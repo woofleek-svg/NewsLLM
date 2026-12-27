@@ -50,7 +50,8 @@ class TestRunCycle:
         ]
 
         # Execute
-        main.run_cycle()
+        with patch("main.get_failed_ids", return_value=set()):
+            main.run_cycle()
 
         # Verify
         mock_fetch.assert_called_once()
@@ -102,6 +103,76 @@ class TestRunCycle:
         mock_get_db.assert_called_once()
         mock_purge.assert_called_once_with(mock_cur)
         mock_conn.close.assert_called_once()
+
+class TestHandledEntryReconciliation:
+    """Entries already stored in Postgres must not block later Miniflux pages."""
+
+    def _run_cycle(self, entries, processed_ids, failed_ids):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+
+        with patch("main.fetch_unread_entries", return_value=entries), \
+             patch("main.get_db_connection", return_value=mock_conn), \
+             patch("main.get_already_processed_ids", return_value=processed_ids), \
+             patch("main.get_failed_ids", return_value=failed_ids), \
+             patch("main.mark_entries_read") as mock_mark_entries, \
+             patch("main.process_article_task") as mock_process, \
+             patch("main.purge_old_records", return_value=0):
+            mock_process.return_value = {
+                "type": "critical",
+                "entry": entries[-1],
+                "error": "retry later",
+            }
+            main.run_cycle()
+
+        return mock_mark_entries, mock_process
+
+    def test_marks_processed_entries_read(self):
+        entries = [{"id": entry_id} for entry_id in range(1, 51)]
+
+        mock_mark_entries, mock_process = self._run_cycle(
+            entries, set(range(1, 51)), set()
+        )
+
+        mock_mark_entries.assert_called_once_with(list(range(1, 51)))
+        mock_process.assert_not_called()
+
+    def test_reconciliation_advances_to_next_page(self):
+        entries = [{"id": entry_id} for entry_id in range(1, 52)]
+        unread = {entry["id"] for entry in entries}
+        processed_ids = set(range(1, 51))
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+
+        def fetch_unread(limit=50):
+            return [entry for entry in entries if entry["id"] in unread][:limit]
+
+        def mark_entries(entry_ids):
+            unread.difference_update(entry_ids)
+
+        with patch("main.fetch_unread_entries", side_effect=fetch_unread) as mock_fetch, \
+             patch("main.get_db_connection", return_value=mock_conn), \
+             patch("main.get_already_processed_ids", side_effect=lambda cur, ids: processed_ids.intersection(ids)), \
+             patch("main.get_failed_ids", return_value=set()), \
+             patch("main.mark_entries_read", side_effect=mark_entries), \
+             patch("main.process_article_task", side_effect=lambda entry: {"type": "critical", "entry": entry, "error": "retry"}), \
+             patch("main.purge_old_records", return_value=0):
+            main.run_cycle()
+            main.run_cycle()
+
+        assert unread == {51}
+        assert mock_fetch.call_count == 2
+
+    def test_marks_previously_failed_entries_read(self):
+        entries = [{"id": 1}, {"id": 2}]
+
+        mock_mark_entries, mock_process = self._run_cycle(entries, set(), {1})
+
+        mock_mark_entries.assert_called_once_with([1])
+        mock_process.assert_called_once_with(entries[1])
+
 
 class TestProcessArticleTask:
     """Tests for the individual article processing task."""
@@ -212,6 +283,22 @@ class TestHealthServer:
         assert data["status"] == "ok"
         assert data["llm_urls"] == main.LLM_URLS
         assert data["db_url"] == "postgresql://test:***@localhost/test"
+
+    @patch("main._database_connected", return_value=False)
+    def test_readyz_returns_503_when_database_is_unavailable(self, mock_db):
+        resp = requests.get(f"http://localhost:{main.HEALTH_PORT}/readyz")
+
+        assert resp.status_code == 503
+        assert resp.json()["db_connected"] is False
+        assert resp.json()["status"] == "not_ready"
+
+    @patch("main._database_connected", return_value=True)
+    def test_readyz_returns_200_when_database_is_available(self, mock_db):
+        resp = requests.get(f"http://localhost:{main.HEALTH_PORT}/readyz")
+
+        assert resp.status_code == 200
+        assert resp.json()["db_connected"] is True
+        assert resp.json()["status"] == "ready"
 
     def test_non_healthz_endpoint(self):
         """Verify that unknown endpoints return 404."""

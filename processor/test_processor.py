@@ -220,6 +220,25 @@ class TestMarkEntryRead:
 
 
     @patch("main._miniflux_session.put")
+    def test_mark_entries_read_batch(self, mock_put):
+        mock_resp = MagicMock()
+        mock_put.return_value = mock_resp
+
+        main.mark_entries_read([42, 43])
+
+        mock_put.assert_called_once_with(
+            f"{main.MINIFLUX_URL}/entries",
+            json={"entry_ids": [42, 43], "status": "read"},
+            timeout=15,
+        )
+        mock_resp.raise_for_status.assert_called_once()
+
+    @patch("main._miniflux_session.put")
+    def test_mark_entries_read_empty(self, mock_put):
+        main.mark_entries_read([])
+        mock_put.assert_not_called()
+
+    @patch("main._miniflux_session.put")
     def test_mark_entry_read_success(self, mock_put):
         mock_resp = MagicMock()
         mock_put.return_value = mock_resp

@@ -112,35 +112,59 @@ if SYSTEM_PROMPT_FILE:
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     """Handle requests in a separate thread."""
 
+def _database_connected() -> bool:
+    """Check output Postgres without letting health requests fail."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
-        """Handle GET requests for health check."""
-        if self.path == '/healthz':
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-
-            masked_db_url = OUTPUT_DB_URL
-            try:
-                parsed = urllib.parse.urlparse(OUTPUT_DB_URL)
-                if parsed.password:
-                    masked_db_url = OUTPUT_DB_URL.replace(":" + parsed.password + "@", ":***@")
-            except Exception:
-                masked_db_url = "***"
-
-            resp = {
-                "status": "ok",
-                "llm_urls": LLM_URLS,
-                "db_url": masked_db_url,
-            }
-            self.wfile.write(json.dumps(resp).encode('utf-8'))
-        else:
+        """Serve liveness and database-backed readiness responses."""
+        if self.path not in ("/healthz", "/readyz"):
             self.send_response(404)
             self.end_headers()
+            return
+
+        db_connected = _database_connected() if self.path == "/readyz" else None
+        if self.path == "/readyz" and not db_connected:
+            self.send_response(503)
+        else:
+            self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+
+        masked_db_url = OUTPUT_DB_URL
+        try:
+            parsed = urllib.parse.urlparse(OUTPUT_DB_URL)
+            if parsed.password:
+                masked_db_url = OUTPUT_DB_URL.replace(":" + parsed.password + "@", ":***@")
+        except Exception:
+            masked_db_url = "***"
+
+        resp = {
+            "status": "ok" if self.path == "/healthz" else ("ready" if db_connected else "not_ready"),
+            "llm_urls": LLM_URLS,
+            "db_url": masked_db_url,
+        }
+        if db_connected is not None:
+            resp["db_connected"] = db_connected
+        self.wfile.write(json.dumps(resp).encode('utf-8'))
 
     def log_message(self, format: str, *args: typing.Any) -> None:
-        """Log an arbitrary message."""
-        # Suppress access logs for health checks
+        """Suppress access logs for health checks."""
         pass
 
 def start_health_server() -> None:
@@ -169,15 +193,30 @@ def fetch_unread_entries(limit: int = 50) -> list[dict]:
     return resp.json().get("entries", [])
 
 
+def _put_entries_read(entry_ids: list[int]) -> None:
+    """Send a Miniflux read acknowledgement for the supplied entries."""
+    resp = _miniflux_session.put(
+        f"{MINIFLUX_URL}/entries",
+        json={"entry_ids": entry_ids, "status": "read"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
+def mark_entries_read(entry_ids: list[int]) -> None:
+    """Mark a batch of Miniflux entries as read."""
+    if not entry_ids:
+        return
+    try:
+        _put_entries_read(entry_ids)
+    except requests.RequestException as exc:
+        log.warning("Failed to mark entries %s as read: %s", entry_ids, exc)
+
+
 def mark_entry_read(entry_id: int) -> None:
     """Mark a single Miniflux entry as read."""
     try:
-        resp = _miniflux_session.put(
-            f"{MINIFLUX_URL}/entries",
-            json={"entry_ids": [entry_id], "status": "read"},
-            timeout=15,
-        )
-        resp.raise_for_status()
+        _put_entries_read([entry_id])
     except requests.RequestException as exc:
         log.warning("Failed to mark entry %d as read: %s", entry_id, exc)
 
@@ -380,6 +419,17 @@ def get_already_processed_ids(cur: psycopg2.extensions.cursor, miniflux_ids: lis
     return {row[0] for row in cur.fetchall()}
 
 
+def get_failed_ids(cur: psycopg2.extensions.cursor, miniflux_ids: list[int]) -> set[int]:
+    """Check which Miniflux IDs already have a dead-letter record."""
+    if not miniflux_ids:
+        return set()
+    cur.execute(
+        "SELECT miniflux_id FROM failed_articles WHERE miniflux_id = ANY(%s)",
+        (miniflux_ids,),
+    )
+    return {row[0] for row in cur.fetchall()}
+
+
 def insert_processed_article(cur: psycopg2.extensions.cursor, entry: dict, llm_output: dict, raw_text: str, processing_ms: int) -> None:
     """Insert a successfully processed article."""
     image_url = extract_image_url(entry)
@@ -512,12 +562,20 @@ def run_cycle() -> None:
                     log.info("No unread entries")
                 else:
                     log.info("Fetched %d unread entries", len(entries))
-                    # Filter already processed
-                    processed_ids = get_already_processed_ids(cur, [e["id"] for e in entries])
-                    to_process = [e for e in entries if e["id"] not in processed_ids]
+                    # Reconcile both output tables so a crashed mark-read operation
+                    # cannot leave the same Miniflux page pinned forever.
+                    entry_ids = [e["id"] for e in entries]
+                    processed_ids = get_already_processed_ids(cur, entry_ids)
+                    failed_ids = get_failed_ids(cur, entry_ids)
+                    handled_ids = processed_ids | failed_ids
+                    already_handled = [e for e in entries if e["id"] in handled_ids]
+                    to_process = [e for e in entries if e["id"] not in handled_ids]
+
+                    if already_handled:
+                        mark_entries_read([e["id"] for e in already_handled])
 
                     if not to_process:
-                        log.info("All fetched entries were already processed")
+                        log.info("All fetched entries were already handled")
                     else:
                         log.info("Processing %d new articles using %d workers", len(to_process), MAX_WORKERS)
 
