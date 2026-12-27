@@ -1,7 +1,7 @@
+import importlib
 import sys
 import os
 import json
-import pytest
 from unittest.mock import patch, MagicMock
 import requests
 import time
@@ -18,6 +18,7 @@ os.environ["PURGE_INTERVAL_HOURS"] = "48"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import main
+importlib.reload(main)
 
 class TestRunCycle:
     """Integration tests for the main processing cycle."""
@@ -65,24 +66,42 @@ class TestRunCycle:
         mock_conn.close.assert_called_once()
 
     @patch("main.fetch_unread_entries")
-    def test_run_cycle_no_entries(self, mock_fetch):
-        """Test cycle when no new entries are available."""
+    @patch("main.get_db_connection")
+    @patch("main.purge_old_records")
+    def test_run_cycle_no_entries(self, mock_purge, mock_get_db, mock_fetch):
+        """Test that retention still runs when no entries are available."""
         mock_fetch.return_value = []
+        mock_conn = MagicMock()
+        mock_get_db.return_value = mock_conn
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_purge.return_value = 0
 
-        with patch("main.get_db_connection") as mock_get_db:
-            main.run_cycle()
-            mock_fetch.assert_called_once()
-            mock_get_db.assert_not_called()
+        main.run_cycle()
+
+        mock_fetch.assert_called_once()
+        mock_get_db.assert_called_once()
+        mock_purge.assert_called_once_with(mock_cur)
+        mock_conn.close.assert_called_once()
 
     @patch("main.fetch_unread_entries")
-    def test_run_cycle_miniflux_unreachable(self, mock_fetch):
-        """Test cycle when Miniflux API is unreachable."""
+    @patch("main.get_db_connection")
+    @patch("main.purge_old_records")
+    def test_run_cycle_miniflux_unreachable(self, mock_purge, mock_get_db, mock_fetch):
+        """Test that retention still runs when Miniflux is unavailable."""
         mock_fetch.side_effect = requests.RequestException("Timeout")
+        mock_conn = MagicMock()
+        mock_get_db.return_value = mock_conn
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_purge.return_value = 0
 
-        with patch("main.get_db_connection") as mock_get_db:
-            main.run_cycle()
-            mock_fetch.assert_called_once()
-            mock_get_db.assert_not_called()
+        main.run_cycle()
+
+        mock_fetch.assert_called_once()
+        mock_get_db.assert_called_once()
+        mock_purge.assert_called_once_with(mock_cur)
+        mock_conn.close.assert_called_once()
 
 class TestProcessArticleTask:
     """Tests for the individual article processing task."""
@@ -123,6 +142,15 @@ class TestProcessArticleTask:
         assert result["error"] == "Failed to parse JSON from LLM response"
         # call_count is MAX_RETRIES + 1 (default 2)
         assert mock_call_llm.call_count == main.MAX_RETRIES + 1
+
+    @patch("main.call_llm")
+    def test_process_article_task_non_object_output(self, mock_call_llm):
+        mock_call_llm.return_value = ([], "[]")
+
+        result = main.process_article_task(self.entry)
+
+        assert result["type"] == "failed"
+        assert "JSON object" in result["error"]
 
     @patch("main.call_llm")
     def test_process_article_task_unreachable(self, mock_call_llm):

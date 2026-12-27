@@ -167,7 +167,7 @@ class TestIntegration(unittest.TestCase):
         orig_user = server.SMTP_USER
         orig_pwd = server.SMTP_PASSWORD
 
-        with patch("server.smtplib.SMTP") as mock_smtp:
+        with patch("server.smtplib.SMTP"):
             # test with SMTP configured
             server.SMTP_USER = "user"
             server.SMTP_PASSWORD = "password"

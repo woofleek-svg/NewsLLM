@@ -27,7 +27,7 @@ jobs:
             --output-format=github \
             --target-version=py312 \
             --select=E,F \
-            || true
+            --ignore=E501,E402
 
       - name: Lint mcp-server
         run: |
@@ -35,7 +35,7 @@ jobs:
             --output-format=github \
             --target-version=py312 \
             --select=E,F \
-            || true
+            --ignore=E501,E402
 
   test:
     name: Test
@@ -67,6 +67,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate Compose configuration
+        run: docker compose --env-file .env.example config --quiet
 
       - name: Build processor image
         run: docker build -t news-processor ./processor

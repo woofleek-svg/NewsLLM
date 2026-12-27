@@ -125,6 +125,10 @@ class TestValidateLLMOutput:
         error = main.validate_llm_output(invalid_data)
         assert "Missing fields:" in error
 
+    @pytest.mark.parametrize("payload", [[], "not-an-object", None])
+    def test_validate_non_object_output(self, payload):
+        assert main.validate_llm_output(payload) == "LLM output must be a JSON object"
+
     def test_validate_tags_not_list(self):
         invalid_data = {"summary": "x", "tags": "y", "entities": [], "urgency_score": 1}
         error = main.validate_llm_output(invalid_data)

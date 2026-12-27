@@ -63,7 +63,7 @@ MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "3"))
 PURGE_INTERVAL_HOURS = int(os.environ.get("PURGE_INTERVAL_HOURS", "48"))
 SYSTEM_PROMPT_FILE = os.environ.get("SYSTEM_PROMPT_FILE", "")
 PROMPT_VERSION = os.environ.get("PROMPT_VERSION", "1")
-HEALTH_PORT = int(os.environ.get("HEALTH_PORT", "9090"))
+HEALTH_PORT = int(os.environ.get("PROCESSOR_HEALTH_PORT", os.environ.get("HEALTH_PORT", "9090")))
 
 if PURGE_INTERVAL_HOURS <= 0:
     raise ValueError("PURGE_INTERVAL_HOURS must be a positive integer.")
@@ -272,6 +272,9 @@ def call_llm(category: str, title: str, feed_name: str, content: str) -> tuple[d
 
 def validate_llm_output(data: dict) -> str | None:
     """Return an error message if the LLM output is missing required fields."""
+    if not isinstance(data, dict):
+        return "LLM output must be a JSON object"
+
     required = {"summary", "tags", "entities", "urgency_score"}
     missing = required - set(data.keys())
     if missing:
@@ -488,19 +491,7 @@ def process_article_task(entry: dict) -> dict:
 
 
 def run_cycle() -> None:
-    """Run one processing cycle: fetch, parallel process, serial write, purge."""
-    try:
-        entries = fetch_unread_entries()
-    except requests.RequestException as exc:
-        log.warning("Miniflux API unreachable: %s — will retry next cycle", exc)
-        return
-
-    if not entries:
-        log.info("No unread entries")
-        return
-
-    log.info("Fetched %d unread entries", len(entries))
-
+    """Run one processing cycle and always apply retention."""
     try:
         conn = get_db_connection()
         conn.autocommit = False
@@ -510,65 +501,78 @@ def run_cycle() -> None:
 
     try:
         with conn.cursor() as cur:
-            # Filter already processed
-            processed_ids = get_already_processed_ids(cur, [e["id"] for e in entries])
-            to_process = [e for e in entries if e["id"] not in processed_ids]
-
-            if not to_process:
-                log.info("All fetched entries were already processed")
-            else:
-                log.info("Processing %d new articles using %d workers", len(to_process), MAX_WORKERS)
-                
-                results = []
-                with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                    future_to_entry = {executor.submit(process_article_task, entry): entry for entry in to_process}
-                    for future in as_completed(future_to_entry):
-                        try:
-                            results.append(future.result())
-                        except Exception as exc:
-                            entry = future_to_entry[future]
-                            log.error("Unhandled exception in worker for article %d: %s", entry["id"], exc)
-
-                # Serial database writes and Miniflux marking
-                for res in results:
-                    entry = res["entry"]
-                    res_type = res["type"]
-
-                    if res_type == "success":
-                        try:
-                            insert_processed_article(cur, entry, res["llm_output"], res["raw_text"], res["processing_ms"])
-                            conn.commit()
-                            mark_entry_read(entry["id"])
-                            log.info("Processed article %d: %s (urgency=%d, %dms)", 
-                                     entry["id"], entry.get("title"), res["llm_output"]["urgency_score"], res["processing_ms"])
-                        except Exception as exc:
-                            conn.rollback()
-                            log.error("Failed to write success result for article %d: %s", entry["id"], exc)
-
-                    elif res_type == "failed":
-                        try:
-                            insert_failed_article(cur, entry, res["error"], res.get("raw_text"))
-                            conn.commit()
-                            mark_entry_read(entry["id"])
-                            log.warning("Article %d written to failed_articles: %s", entry["id"], res["error"])
-                        except Exception as exc:
-                            conn.rollback()
-                            log.error("Failed to write failure result for article %d: %s", entry["id"], exc)
-
-                    elif res_type == "critical":
-                        log.error("Critical worker failure for article %d: %s — will retry next cycle", entry["id"], res["error"])
-                        # We don't mark as read, so it will be retried
-
-            # Purge old records at end of cycle
             try:
-                purged = purge_old_records(cur)
-                conn.commit()
-                if purged:
-                    log.info("Purged %d records older than %d hours", purged, PURGE_INTERVAL_HOURS)
-            except Exception as exc:
-                conn.rollback()
-                log.error("Purge failed: %s", exc)
+                try:
+                    entries = fetch_unread_entries()
+                except requests.RequestException as exc:
+                    log.warning("Miniflux API unreachable: %s — will retry next cycle", exc)
+                    entries = []
 
+                if not entries:
+                    log.info("No unread entries")
+                else:
+                    log.info("Fetched %d unread entries", len(entries))
+                    # Filter already processed
+                    processed_ids = get_already_processed_ids(cur, [e["id"] for e in entries])
+                    to_process = [e for e in entries if e["id"] not in processed_ids]
+
+                    if not to_process:
+                        log.info("All fetched entries were already processed")
+                    else:
+                        log.info("Processing %d new articles using %d workers", len(to_process), MAX_WORKERS)
+
+                        results = []
+                        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                            future_to_entry = {executor.submit(process_article_task, entry): entry for entry in to_process}
+                            for future in as_completed(future_to_entry):
+                                try:
+                                    results.append(future.result())
+                                except Exception as exc:
+                                    entry = future_to_entry[future]
+                                    log.error("Unhandled exception in worker for article %d: %s", entry["id"], exc)
+
+                        # Serial database writes and Miniflux marking
+                        for res in results:
+                            entry = res["entry"]
+                            res_type = res["type"]
+
+                            if res_type == "success":
+                                try:
+                                    insert_processed_article(cur, entry, res["llm_output"], res["raw_text"], res["processing_ms"])
+                                    conn.commit()
+                                    mark_entry_read(entry["id"])
+                                    log.info("Processed article %d: %s (urgency=%d, %dms)",
+                                             entry["id"], entry.get("title"), res["llm_output"]["urgency_score"], res["processing_ms"])
+                                except Exception as exc:
+                                    conn.rollback()
+                                    log.error("Failed to write success result for article %d: %s", entry["id"], exc)
+
+                            elif res_type == "failed":
+                                try:
+                                    insert_failed_article(cur, entry, res["error"], res.get("raw_text"))
+                                    conn.commit()
+                                    mark_entry_read(entry["id"])
+                                    log.warning("Article %d written to failed_articles: %s", entry["id"], res["error"])
+                                except Exception as exc:
+                                    conn.rollback()
+                                    log.error("Failed to write failure result for article %d: %s", entry["id"], exc)
+
+                            elif res_type == "critical":
+                                log.error("Critical worker failure for article %d: %s — will retry next cycle", entry["id"], res["error"])
+                                # We don't mark as read, so it will be retried
+            finally:
+                # Retention must run even when ingestion is idle or unavailable.
+                try:
+                    purged = purge_old_records(cur)
+                    conn.commit()
+                    if purged:
+                        log.info("Purged %d records older than %d hours", purged, PURGE_INTERVAL_HOURS)
+                except Exception as exc:
+                    conn.rollback()
+                    log.error("Purge failed: %s", exc)
+    except Exception as exc:
+        conn.rollback()
+        log.error("Processing cycle failed: %s", exc)
     finally:
         conn.close()
 

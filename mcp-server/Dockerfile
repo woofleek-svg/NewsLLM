@@ -11,6 +11,6 @@ COPY server.py .
 COPY themes.json .
 COPY shared ./shared
 
-EXPOSE 8000
+EXPOSE 8100
 
 CMD ["python", "-u", "server.py"]

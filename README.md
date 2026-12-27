@@ -1,5 +1,8 @@
 # NewsLLM
 
+[![CI](https://github.com/woofleek-svg/NewsLLM/actions/workflows/ci.yml/badge.svg)](https://github.com/woofleek-svg/NewsLLM/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
 Automated AI news aggregator and alerting system for homelab deployment. Pulls articles from RSS feeds via Miniflux, summarizes and scores them using a local LLM (Qwen 3.5 via llama.cpp), and serves structured results through an MCP server for AI-assisted briefings and email delivery.
 
 ```
@@ -22,7 +25,7 @@ Automated AI news aggregator and alerting system for homelab deployment. Pulls a
 - **LLM-powered analysis** — each article gets a 2-3 sentence summary, topic tags, named entity extraction, and a 3-tier urgency score (routine / notable / breaking)
 - **MCP server** with progressive discovery tools — list sources, get briefings, search by keyword/tag, drill into articles
 - **Themed email briefings** — styled HTML emails with article thumbnails, grouped by urgency, with customizable themes per category (edit `themes.json` — no code changes needed)
-- **48-hour rolling window** — automatic purge keeps the database lightweight
+- **Configurable retention** — `PURGE_INTERVAL_HOURS` controls the rolling window (48 hours by default) and runs even when ingestion is idle.
 - **Image extraction** — pulls article images from RSS enclosures or content HTML
 - **Network isolation** — Miniflux DB is firewalled from everything except Miniflux itself
 
@@ -34,27 +37,38 @@ Automated AI news aggregator and alerting system for homelab deployment. Pulls a
 
 ## Quick Start
 
+You need Docker Engine with Compose v2 and an OpenAI-compatible LLM endpoint. Python is only needed for local development and tests.
+
 ```bash
-# Clone the repo
 git clone https://github.com/woofleek-svg/NewsLLM.git
 cd NewsLLM
-
-# Configure environment
 cp .env.example .env
-# Edit .env — set passwords, LLM endpoint, and optionally email credentials
+# Edit .env: choose passwords, set LLM_URL/LLM_MODEL, and add SMTP details if wanted.
 
-# Start databases and Miniflux
-docker compose up -d postgres-miniflux postgres-output miniflux
-
-# Open Miniflux at http://localhost:8085
-# - Log in with your MINIFLUX_ADMIN_USERNAME/PASSWORD
-# - Add RSS feeds and organize into categories
-# - Go to Settings > API Keys > generate a key
-# - Paste the key into .env as MINIFLUX_API_KEY
-
-# Start the processor and MCP server
-docker compose up -d news-processor mcp-server
+docker compose up -d --build postgres-miniflux postgres-output miniflux
 ```
+
+Open Miniflux at `http://localhost:8085`, add RSS feeds and categories, then create an API key under **Settings → API Keys**. Put that key in `.env` as `MINIFLUX_API_KEY` and restart the processor:
+
+```bash
+docker compose up -d --build news-processor mcp-server
+docker compose ps
+```
+
+The services are:
+
+- Miniflux UI: `http://localhost:8085`
+- MCP streamable HTTP: `http://localhost:8100/mcp`
+- Processor health: `http://localhost:9090/healthz`
+- MCP health: `http://localhost:9091/healthz`
+
+To validate the example configuration without starting containers:
+
+```bash
+docker compose --env-file .env.example config --quiet
+```
+
+Database passwords are interpolated into the connection URLs, so use URL-safe values containing letters, numbers, `_`, or `-`.
 
 ## Services
 
@@ -85,7 +99,9 @@ The MCP server exposes these tools for AI clients:
 
 ### Connecting an MCP Client
 
-The server uses streamable-http transport at `http://<host>:8100/mcp`.
+The server uses streamable-http transport at `http://<host>:8100/mcp` by default. Set `MCP_PORT` if you need a different host port.
+
+**Security note:** the MCP endpoint does not implement authentication. Keep it on a trusted homelab network or place it behind your existing authenticated proxy before exposing it beyond your LAN.
 
 **Claude Desktop / Claude Code:**
 ```json
@@ -144,16 +160,24 @@ Key settings:
 | Variable | Default | Description |
 |---|---|---|
 | `LLM_BACKEND` | `llama.cpp` | Backend type: `llama.cpp`, `litellm`, `ollama`, `vllm`, or `generic` |
-| `LLM_URL` | — | Chat completions endpoint (see examples below) |
+| `LLM_URL` | `http://host.docker.internal:8080/v1/chat/completions` | Chat completions endpoint |
+| `LLM_URLS` | — | Optional comma-separated endpoints for round-robin load balancing; overrides `LLM_URL` |
 | `LLM_MODEL` | `qwen3.5-35b` | Model name passed to the API |
 | `LLM_API_KEY` | — | Bearer token (required for vLLM with auth) |
+| `MINIFLUX_API_KEY` | — | Miniflux API key; required before processing starts |
 | `POLL_INTERVAL` | `300` | Seconds between Miniflux polls |
 | `MAX_CONTENT_LENGTH` | `64000` | Max article chars sent to the LLM |
-| `MAX_RETRIES` | `1` | Retries on malformed LLM output before writing to failed_articles |
+| `MAX_RETRIES` | `1` | Retries on malformed LLM output before writing to `failed_articles` |
+| `MAX_WORKERS` | `3` | Concurrent LLM requests per processing cycle |
+| `PURGE_INTERVAL_HOURS` | `48` | Retention window for processed and failed articles |
+| `MCP_PORT` | `8100` | Host and container port for the MCP endpoint |
+| `PROCESSOR_HEALTH_PORT` | `9090` | Processor health server port |
+| `MCP_HEALTH_PORT` | `9091` | MCP health server port |
 | `SMTP_HOST` | `smtp.gmail.com` | SMTP server hostname |
 | `SMTP_PORT` | `587` | SMTP server port |
 | `SMTP_USER` / `SMTP_PASSWORD` | — | SMTP credentials for email briefings |
 | `EMAIL_RECIPIENTS` | — | Comma-separated default email recipients |
+| `EMAIL_RATE_LIMIT` | `10` | Emails per minute; `0` disables the limit |
 
 ### LLM Backend Examples
 
@@ -238,20 +262,57 @@ Then use it: `email_briefing(subject="...", category="My City", theme="my-city")
 
 ```
 NewsLLM/
-├── docker-compose.yml        # All services with network isolation
+├── docker-compose.yml        # All services and network isolation
 ├── .env.example              # Configuration template
 ├── init-output-db.sql        # Output database schema
+├── shared/                   # URL helpers copied into both images
 ├── processor/
 │   ├── Dockerfile
 │   ├── requirements.txt
-│   └── main.py               # LLM processing pipeline
+│   ├── main.py               # LLM processing pipeline
+│   └── test_*.py             # Processor unit and integration tests
 ├── mcp-server/
 │   ├── Dockerfile
 │   ├── requirements.txt
 │   ├── server.py             # MCP tool server + email
-│   └── themes.json           # Email theme definitions (hot-reloaded)
-└── ai-news-aggregator-implementation-plan.md
+│   ├── themes.json           # Email theme definitions (hot-reloaded)
+│   └── test_*.py             # MCP and email tests
+├── .github/workflows/ci.yml  # Tests, lint, Compose, and image builds
+└── ai-news-aggregator-implementation-plan.md  # Historical design notes
 ```
+
+## Development and Contributing
+
+Create an isolated Python environment and install both components' dependencies:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r processor/requirements.txt -r mcp-server/requirements.txt
+pip install ruff
+```
+
+Run the same checks used by CI:
+
+```bash
+(cd processor && pytest)
+(cd mcp-server && pytest)
+ruff check processor/ mcp-server/ --select=E,F --ignore=E501,E402 --target-version=py312
+docker compose --env-file .env.example config --quiet
+docker build -t news-processor ./processor
+docker build -t news-mcp-server ./mcp-server
+```
+
+Keep changes focused, add regression tests for behavioral fixes, and include the verification commands in your pull request. Do not commit `.env` or real credentials.
+
+## Troubleshooting
+
+- **Miniflux returns authentication errors:** confirm `MINIFLUX_API_KEY` is set in `.env`, then run `docker compose up -d --force-recreate news-processor`.
+- **The processor cannot reach the LLM on Linux:** `docker-compose.yml` maps `host.docker.internal` to the host gateway. Set `LLM_URL` to an address reachable from the container if your LLM uses a different interface.
+- **Port 8100 or a health port is already in use:** change `MCP_PORT`, `PROCESSOR_HEALTH_PORT`, or `MCP_HEALTH_PORT` in `.env` and update the corresponding client/health URL.
+- **No articles are purged:** retention runs at the end of every processor cycle, including idle cycles. Check the processor logs and `PURGE_INTERVAL_HOURS`.
+- **Email is not sent:** configure `SMTP_USER`, `SMTP_PASSWORD`, and at least one recipient. `EMAIL_RATE_LIMIT=0` disables rate limiting.
+
 ## Example Image
 <img width="1318" height="2014" alt="image" src="https://github.com/user-attachments/assets/8690e869-176a-4075-a2c1-4b02e6dd3cd7" />
 
