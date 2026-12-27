@@ -1,8 +1,6 @@
 import os
 import sys
-import time
 from unittest.mock import MagicMock, patch
-import pytest
 
 # mock OUTPUT_DB_URL so server.py can be imported without crashing
 os.environ["OUTPUT_DB_URL"] = "postgresql://mock"
@@ -33,6 +31,13 @@ class TestEmailRateLimiter:
 
         # The 16th should fail
         assert limiter.acquire() is False
+
+    def test_zero_disables_rate_limit(self):
+        limiter = EmailRateLimiter(max_emails_per_minute=0, max_burst=1)
+
+        assert limiter.acquire() is True
+        assert limiter.acquire() is True
+        assert limiter.wait_time() == 0.0
 
     def test_refill_over_time(self):
         limiter = EmailRateLimiter(max_emails_per_minute=60, max_burst=60)

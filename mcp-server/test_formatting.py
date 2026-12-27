@@ -2,7 +2,6 @@ import os
 import sys
 from unittest.mock import MagicMock
 from datetime import datetime, timezone
-import pytest
 
 # mock OUTPUT_DB_URL so server.py can be imported without crashing
 os.environ["OUTPUT_DB_URL"] = "postgresql://mock"
@@ -13,7 +12,7 @@ sys.modules["mcp"] = MagicMock()
 sys.modules["mcp.server"] = MagicMock()
 sys.modules["mcp.server.fastmcp"] = MagicMock()
 
-from server import _format_article_summary, _format_article_full, _build_plain_text, URGENCY_LABELS
+from server import _format_article_summary, _format_article_full, _build_plain_text
 
 class TestFormatting:
     def setup_method(self, method):

@@ -13,7 +13,6 @@ import ssl
 import threading
 import time
 import typing
-import urllib.parse
 from contextlib import contextmanager
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -34,7 +33,9 @@ SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
 EMAIL_RECIPIENTS = [e.strip() for e in os.environ.get("EMAIL_RECIPIENTS", "").split(",") if e.strip()]
-HEALTH_PORT = int(os.environ.get("HEALTH_PORT", "9091"))
+HEALTH_PORT = int(os.environ.get("MCP_HEALTH_PORT", os.environ.get("HEALTH_PORT", "9091")))
+MCP_HOST = os.environ.get("MCP_HOST", "0.0.0.0")
+MCP_PORT = int(os.environ.get("MCP_PORT", "8100"))
 
 
 class EmailRateLimiter:
@@ -42,12 +43,13 @@ class EmailRateLimiter:
 
     Limits to max_emails_per_minute across all email functions (send_email, email_briefing).
     Default: 10 emails/minute (configurable via EMAIL_RATE_LIMIT env var).
+    A rate of zero disables rate limiting.
     """
 
     def __init__(self, max_emails_per_minute: int = 10, max_burst: int = 15) -> None:
         """Initialize the email rate limiter."""
-        self.max_emails = max_emails_per_minute
-        self.max_burst = max_burst
+        self.max_emails = max(0, max_emails_per_minute)
+        self.max_burst = max(1, max_burst)
         self.tokens = float(max_burst)
         self.last_refill = time.monotonic()
         self.lock = threading.Lock()
@@ -63,6 +65,8 @@ class EmailRateLimiter:
     def acquire(self) -> bool:
         """Acquire a token. Returns False if rate limited."""
         with self.lock:
+            if self.max_emails == 0:
+                return True
             self._refill()
             if self.tokens >= 1.0:
                 self.tokens -= 1.0
@@ -72,6 +76,8 @@ class EmailRateLimiter:
     def wait_time(self) -> float:
         """Seconds until next token is available."""
         with self.lock:
+            if self.max_emails == 0:
+                return 0.0
             self._refill()
             if self.tokens >= 1.0:
                 return 0.0
@@ -86,8 +92,8 @@ _email_limiter = EmailRateLimiter(max_emails_per_minute=_email_rate_limit, max_b
 
 mcp = FastMCP(
     "NewsLLM",
-    host="0.0.0.0",
-    port=8000,
+    host=MCP_HOST,
+    port=MCP_PORT,
     instructions=(
         "News aggregator with processed and summarized articles from RSS feeds. "
         "Start with list_sources() to discover available categories and feeds, "

@@ -7,7 +7,7 @@ services:
       - miniflux_data:/var/lib/postgresql/data
     environment:
       POSTGRES_USER: miniflux
-      POSTGRES_PASSWORD: ${MINIFLUX_DB_PASSWORD}
+      POSTGRES_PASSWORD: ${MINIFLUX_DB_PASSWORD:?Set MINIFLUX_DB_PASSWORD in .env}
       POSTGRES_DB: miniflux
     networks:
       - ingestion
@@ -24,11 +24,11 @@ services:
       postgres-miniflux:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgres://miniflux:${MINIFLUX_DB_PASSWORD}@postgres-miniflux/miniflux?sslmode=disable
+      DATABASE_URL: postgres://miniflux:${MINIFLUX_DB_PASSWORD:?Set MINIFLUX_DB_PASSWORD in .env}@postgres-miniflux/miniflux?sslmode=disable
       RUN_MIGRATIONS: "1"
       CREATE_ADMIN: "1"
-      ADMIN_USERNAME: ${MINIFLUX_ADMIN_USERNAME}
-      ADMIN_PASSWORD: ${MINIFLUX_ADMIN_PASSWORD}
+      ADMIN_USERNAME: ${MINIFLUX_ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${MINIFLUX_ADMIN_PASSWORD:?Set MINIFLUX_ADMIN_PASSWORD in .env}
       POLLING_FREQUENCY: "30"
       CLEANUP_ARCHIVE_UNREAD_DAYS: "7"
       CLEANUP_ARCHIVE_READ_DAYS: "7"
@@ -47,7 +47,7 @@ services:
       - ./init-output-db.sql:/docker-entrypoint-initdb.d/init.sql
     environment:
       POSTGRES_USER: newsagent
-      POSTGRES_PASSWORD: ${OUTPUT_DB_PASSWORD}
+      POSTGRES_PASSWORD: ${OUTPUT_DB_PASSWORD:?Set OUTPUT_DB_PASSWORD in .env}
       POSTGRES_DB: news_output
     networks:
       - processing
@@ -62,6 +62,8 @@ services:
   news-processor:
     build: ./processor
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       miniflux:
         condition: service_started
@@ -69,53 +71,58 @@ services:
         condition: service_healthy
     environment:
       MINIFLUX_URL: http://miniflux:8080/v1
-      MINIFLUX_API_KEY: ${MINIFLUX_API_KEY}
-      LLM_URL: ${LLM_URL:-${LLAMA_CPP_URL}}
-      LLM_MODEL: ${LLM_MODEL:-${LLAMA_MODEL}}
+      MINIFLUX_API_KEY: ${MINIFLUX_API_KEY:-}
+      LLM_URLS: ${LLM_URLS:-}
+      LLM_URL: ${LLM_URL:-${LLAMA_CPP_URL:-http://host.docker.internal:8080/v1/chat/completions}}
+      LLM_MODEL: ${LLM_MODEL:-${LLAMA_MODEL:-qwen3.5-35b}}
       LLM_BACKEND: ${LLM_BACKEND:-llama.cpp}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      OUTPUT_DB_URL: postgresql://newsagent:${OUTPUT_DB_PASSWORD}@postgres-output:5432/news_output
-      POLL_INTERVAL: ${POLL_INTERVAL}
-      MAX_CONTENT_LENGTH: ${MAX_CONTENT_LENGTH}
-      MAX_RETRIES: ${MAX_RETRIES}
+      OUTPUT_DB_URL: postgresql://newsagent:${OUTPUT_DB_PASSWORD:?Set OUTPUT_DB_PASSWORD in .env}@postgres-output:5432/news_output
+      POLL_INTERVAL: ${POLL_INTERVAL:-300}
+      MAX_CONTENT_LENGTH: ${MAX_CONTENT_LENGTH:-64000}
+      MAX_RETRIES: ${MAX_RETRIES:-1}
+      MAX_WORKERS: ${MAX_WORKERS:-3}
       PURGE_INTERVAL_HOURS: ${PURGE_INTERVAL_HOURS:-48}
       SYSTEM_PROMPT_FILE: ${SYSTEM_PROMPT_FILE:-}
       PROMPT_VERSION: ${PROMPT_VERSION:-1}
+      PROCESSOR_HEALTH_PORT: ${PROCESSOR_HEALTH_PORT:-9090}
     networks:
       - processing
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9090/healthz || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:${PROCESSOR_HEALTH_PORT:-9090}/healthz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
 
-# --- MCP Layer ---
-  # Internal network only — no host port exposure.
-  # This service has no authentication and must remain unreachable
-  # from untrusted networks. All inbound access flows through the
-  # Docker compose service network, not a host port.
+  # --- MCP Layer ---
+  # The MCP endpoint has no authentication. Keep it on a trusted homelab
+  # network or place it behind your existing authenticated proxy.
   mcp-server:
     build: ./mcp-server
     restart: unless-stopped
     depends_on:
       postgres-output:
         condition: service_healthy
+    ports:
+      - "${MCP_PORT:-8100}:8100"
     volumes:
-      - ./mcp-server/themes.json:/app/themes.json
+      - ./mcp-server/themes.json:/app/themes.json:ro
     environment:
-      OUTPUT_DB_URL: postgresql://newsagent:***@postgres-output:5432/news_output
-      SMTP_USER: ${SMTP_USER}
-      SMTP_PASSWORD: ${SMTP_PASSWORD}
+      OUTPUT_DB_URL: postgresql://newsagent:${OUTPUT_DB_PASSWORD:?Set OUTPUT_DB_PASSWORD in .env}@postgres-output:5432/news_output
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: ${MCP_PORT:-8100}
+      MCP_HEALTH_PORT: ${MCP_HEALTH_PORT:-9091}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
       SMTP_PORT: ${SMTP_PORT:-587}
-      EMAIL_RECIPIENTS: ${EMAIL_RECIPIENTS}
+      EMAIL_RECIPIENTS: ${EMAIL_RECIPIENTS:-}
       EMAIL_RATE_LIMIT: ${EMAIL_RATE_LIMIT:-10}
-      HEALTH_PORT: ${HEALTH_PORT:-9091}
     networks:
       - mcp
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9091/healthz || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:${MCP_HEALTH_PORT:-9091}/healthz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
