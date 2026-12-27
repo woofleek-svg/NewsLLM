@@ -35,13 +35,86 @@ log = logging.getLogger("news-processor")
 # Configuration
 # ---------------------------------------------------------------------------
 
-MINIFLUX_URL = os.environ["MINIFLUX_URL"]
-MINIFLUX_API_KEY = os.environ["MINIFLUX_API_KEY"]
+class ConfigurationError(ValueError):
+    """Raised when the processor environment is not usable."""
+
+
+_PLACEHOLDER_CREDENTIALS = {"***", "password", "password123", "todo", "tbd"}
+_PLACEHOLDER_CREDENTIAL_PREFIXES = (
+    "changeme",
+    "change_me",
+    "change-me",
+    "replace_me",
+    "replace-me",
+    "your_",
+    "your-",
+)
+
+
+def _is_placeholder_credential(value: str) -> bool:
+    """Return whether a credential still contains an example value."""
+    normalized = value.strip().lower()
+    return normalized in _PLACEHOLDER_CREDENTIALS or normalized.startswith(_PLACEHOLDER_CREDENTIAL_PREFIXES)
+
+
+def _required_env(name: str) -> str:
+    """Read a required, non-empty environment variable."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise ConfigurationError(f"{name} is required; set it in .env before starting the processor.")
+    return value
+
+
+def _reject_placeholder(name: str, value: str) -> None:
+    """Reject example credentials with an actionable error."""
+    if _is_placeholder_credential(value):
+        raise ConfigurationError(f"{name} contains a placeholder credential; replace it in .env.")
+
+
+def _int_env(name: str, default: int, minimum: int, maximum: int | None = None) -> int:
+    """Read an integer setting and enforce its allowed range."""
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ConfigurationError(f"{name} must be an integer; got {raw!r}.") from None
+    if value < minimum or (maximum is not None and value > maximum):
+        range_description = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise ConfigurationError(f"{name} must be {range_description}; got {value}.")
+    return value
+
+
+def _validate_database_url(url: str) -> None:
+    """Reject a placeholder password embedded in OUTPUT_DB_URL."""
+    try:
+        password = urllib.parse.urlparse(url).password
+    except ValueError as exc:
+        raise ConfigurationError(f"OUTPUT_DB_URL is malformed: {exc}") from exc
+    if password and _is_placeholder_credential(urllib.parse.unquote(password)):
+        raise ConfigurationError(
+            "OUTPUT_DB_URL contains placeholder OUTPUT_DB_PASSWORD; set a real password in .env."
+        )
+
+
+def _validate_credentials() -> None:
+    """Validate database credentials supplied directly or through Compose."""
+    for name in ("MINIFLUX_DB_PASSWORD", "MINIFLUX_ADMIN_PASSWORD", "OUTPUT_DB_PASSWORD"):
+        value = os.environ.get(name)
+        if value:
+            _reject_placeholder(name, value)
+
+
+MINIFLUX_URL = _required_env("MINIFLUX_URL")
+MINIFLUX_API_KEY = _required_env("MINIFLUX_API_KEY")
+_reject_placeholder("MINIFLUX_API_KEY", MINIFLUX_API_KEY)
+OUTPUT_DB_URL = _required_env("OUTPUT_DB_URL")
+_validate_database_url(OUTPUT_DB_URL)
+_validate_credentials()
 
 # Support multiple LLM endpoints for load balancing
-_raw_llm_urls = (os.environ.get("LLM_URLS") or 
-                 os.environ.get("LLM_URL") or 
-                 os.environ.get("LLAMA_CPP_URL") or 
+_raw_llm_urls = (os.environ.get("LLM_URLS") or
+                 os.environ.get("LLM_URL") or
+                 os.environ.get("LLAMA_CPP_URL") or
                  "http://10.0.0.5:8000/v1/chat/completions")
 LLM_URLS = [u.strip() for u in _raw_llm_urls.split(",") if u.strip()]
 LLM_URL_CYCLE = itertools.cycle(LLM_URLS)
@@ -55,18 +128,17 @@ def get_next_llm_url() -> str:
 LLM_MODEL = os.environ.get("LLM_MODEL") or os.environ.get("LLAMA_MODEL", "qwen3.5-35b")
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "llama.cpp")  # llama.cpp | litellm | ollama | vllm | generic
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")  # Required for vLLM with auth, optional otherwise
-OUTPUT_DB_URL = os.environ["OUTPUT_DB_URL"]
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "300"))
-MAX_CONTENT_LENGTH = int(os.environ.get("MAX_CONTENT_LENGTH", "64000"))
-MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "1"))
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "3"))
-PURGE_INTERVAL_HOURS = int(os.environ.get("PURGE_INTERVAL_HOURS", "48"))
+POLL_INTERVAL = _int_env("POLL_INTERVAL", 300, minimum=1)
+MAX_CONTENT_LENGTH = _int_env("MAX_CONTENT_LENGTH", 64000, minimum=1)
+MAX_RETRIES = _int_env("MAX_RETRIES", 1, minimum=0)
+MAX_WORKERS = _int_env("MAX_WORKERS", 3, minimum=1)
+PURGE_INTERVAL_HOURS = _int_env("PURGE_INTERVAL_HOURS", 48, minimum=1)
 SYSTEM_PROMPT_FILE = os.environ.get("SYSTEM_PROMPT_FILE", "")
 PROMPT_VERSION = os.environ.get("PROMPT_VERSION", "1")
-HEALTH_PORT = int(os.environ.get("PROCESSOR_HEALTH_PORT", os.environ.get("HEALTH_PORT", "9090")))
-
-if PURGE_INTERVAL_HOURS <= 0:
-    raise ValueError("PURGE_INTERVAL_HOURS must be a positive integer.")
+if os.environ.get("PROCESSOR_HEALTH_PORT"):
+    HEALTH_PORT = _int_env("PROCESSOR_HEALTH_PORT", 9090, minimum=1, maximum=65535)
+else:
+    HEALTH_PORT = _int_env("HEALTH_PORT", 9090, minimum=1, maximum=65535)
 
 SYSTEM_PROMPT = """\
 You are a news analysis assistant. You will receive a news article and must \

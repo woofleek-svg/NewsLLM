@@ -72,12 +72,15 @@ services:
     environment:
       MINIFLUX_URL: http://miniflux:8080/v1
       MINIFLUX_API_KEY: ${MINIFLUX_API_KEY:-}
+      MINIFLUX_DB_PASSWORD: ${MINIFLUX_DB_PASSWORD:-}
+      MINIFLUX_ADMIN_PASSWORD: ${MINIFLUX_ADMIN_PASSWORD:-}
       LLM_URLS: ${LLM_URLS:-}
       LLM_URL: ${LLM_URL:-${LLAMA_CPP_URL:-http://host.docker.internal:8080/v1/chat/completions}}
       LLM_MODEL: ${LLM_MODEL:-${LLAMA_MODEL:-qwen3.5-35b}}
       LLM_BACKEND: ${LLM_BACKEND:-llama.cpp}
       LLM_API_KEY: ${LLM_API_KEY:-}
       OUTPUT_DB_URL: postgresql://newsagent:${OUTPUT_DB_PASSWORD:?Set OUTPUT_DB_PASSWORD in .env}@postgres-output:5432/news_output
+      OUTPUT_DB_PASSWORD: ${OUTPUT_DB_PASSWORD:-}
       POLL_INTERVAL: ${POLL_INTERVAL:-300}
       MAX_CONTENT_LENGTH: ${MAX_CONTENT_LENGTH:-64000}
       MAX_RETRIES: ${MAX_RETRIES:-1}

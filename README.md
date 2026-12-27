@@ -159,6 +159,8 @@ Swap the category, theme, and subject to create variants for different cities or
 
 All configuration is via environment variables in `.env`. See [.env.example](.env.example) for the full list.
 
+The processor validates configuration at startup. `MINIFLUX_URL`, `MINIFLUX_API_KEY`, and `OUTPUT_DB_URL` must be non-empty. `POLL_INTERVAL`, `MAX_CONTENT_LENGTH`, `MAX_WORKERS`, `PURGE_INTERVAL_HOURS`, and health ports must be positive; `MAX_RETRIES=0` is allowed to disable retries. Replace the `changeme_...` example passwords and placeholder API keys — placeholder credentials are rejected with an actionable startup error.
+
 Key settings:
 
 | Variable | Default | Description |

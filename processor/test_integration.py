@@ -9,7 +9,7 @@ import time
 # Set up environment for module initialization
 os.environ["MINIFLUX_URL"] = "http://miniflux"
 os.environ["MINIFLUX_API_KEY"] = "test"
-os.environ["OUTPUT_DB_URL"] = "postgresql://test:test@localhost/test"
+os.environ["OUTPUT_DB_URL"] = "postgresql://test:real-password@localhost/test"
 os.environ["LLM_URL"] = "http://llm"
 os.environ["POLL_INTERVAL"] = "60"
 os.environ["PURGE_INTERVAL_HOURS"] = "48"
