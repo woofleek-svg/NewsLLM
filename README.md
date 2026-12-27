@@ -59,8 +59,12 @@ The services are:
 
 - Miniflux UI: `http://localhost:8085`
 - MCP streamable HTTP: `http://localhost:8100/mcp`
-- Processor health: `http://localhost:9090/healthz`
-- MCP health: `http://localhost:9091/healthz`
+- Processor liveness: `http://localhost:9090/healthz`
+- Processor readiness: `http://localhost:9090/readyz`
+- MCP liveness: `http://localhost:9091/healthz`
+- MCP readiness: `http://localhost:9091/readyz`
+
+`/healthz` reports process liveness. `/readyz` returns **503** when the output Postgres database is unavailable; Compose healthchecks use the readiness endpoints.
 
 To validate the example configuration without starting containers:
 

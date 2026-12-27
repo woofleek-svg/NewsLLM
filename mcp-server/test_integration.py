@@ -2,6 +2,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import sys
 import os
+import http.client
+import json
+import threading
 from datetime import datetime
 import importlib
 
@@ -210,6 +213,55 @@ class TestIntegration(unittest.TestCase):
 
         server.SMTP_USER = orig_user
         server.SMTP_PASSWORD = orig_pwd
+
+class TestHealthServer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = server.ThreadedHTTPServer(("127.0.0.1", 0), server.HealthHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=2)
+
+    def _get(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def test_healthz_remains_liveness_when_database_is_down(self):
+        with patch("server.get_db", side_effect=Exception("down")), \
+             patch("server._database_connected", return_value=False):
+            status, payload = self._get("/healthz")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ok")
+        self.assertFalse(payload["db_connected"])
+
+    def test_readyz_returns_503_when_database_is_down(self):
+        with patch("server._database_connected", return_value=False):
+            status, payload = self._get("/readyz")
+
+        self.assertEqual(status, 503)
+        self.assertEqual(payload["status"], "not_ready")
+        self.assertFalse(payload["db_connected"])
+
+    def test_readyz_returns_200_when_database_is_up(self):
+        with patch("server._database_connected", return_value=True):
+            status, payload = self._get("/readyz")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ready")
+        self.assertTrue(payload["db_connected"])
+
 
 if __name__ == '__main__':
     unittest.main()

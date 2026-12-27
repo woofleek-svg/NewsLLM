@@ -831,34 +831,40 @@ def send_email(subject: str, body: str, recipients: list[str] | None = None) -> 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     """Handle requests in a separate thread."""
 
+def _database_connected() -> bool:
+    """Check output Postgres without letting health requests fail."""
+    try:
+        with get_db() as cur:
+            cur.execute("SELECT 1")
+        return True
+    except Exception:
+        return False
+
+
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
-        """Handle GET requests for health check."""
-        if self.path == '/healthz':
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-
-            db_connected = False
-            try:
-                with get_db() as cur:
-                    cur.execute("SELECT 1")
-                    db_connected = True
-            except Exception:
-                db_connected = False
-
-            resp = {
-                "status": "ok",
-                "db_connected": db_connected,
-            }
-            self.wfile.write(json.dumps(resp).encode('utf-8'))
-        else:
+        """Serve liveness and database-backed readiness responses."""
+        if self.path not in ("/healthz", "/readyz"):
             self.send_response(404)
             self.end_headers()
+            return
+
+        db_connected = _database_connected()
+        if self.path == "/readyz" and not db_connected:
+            self.send_response(503)
+        else:
+            self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+
+        resp = {
+            "status": "ok" if self.path == "/healthz" else ("ready" if db_connected else "not_ready"),
+            "db_connected": db_connected,
+        }
+        self.wfile.write(json.dumps(resp).encode('utf-8'))
 
     def log_message(self, format: str, *args: typing.Any) -> None:
-        """Log an arbitrary message."""
-        # Suppress access logs for health checks
+        """Suppress access logs for health checks."""
         pass
 
 def start_health_server() -> None:

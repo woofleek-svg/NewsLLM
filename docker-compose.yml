@@ -89,7 +89,7 @@ services:
     networks:
       - processing
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:${PROCESSOR_HEALTH_PORT:-9090}/healthz || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:${PROCESSOR_HEALTH_PORT:-9090}/readyz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -122,7 +122,7 @@ services:
     networks:
       - mcp
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:${MCP_HEALTH_PORT:-9091}/healthz || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:${MCP_HEALTH_PORT:-9091}/readyz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

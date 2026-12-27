@@ -12,7 +12,7 @@ os.environ["MINIFLUX_API_KEY"] = "key"
 os.environ["OUTPUT_DB_URL"] = "postgres://db"
 os.environ["LLM_URL"] = "http://llm"
 
-from main import _optimize_image_url, get_already_processed_ids, extract_image_url, insert_failed_article
+from main import _optimize_image_url, get_already_processed_ids, get_failed_ids, extract_image_url, insert_failed_article
 
 class TestOptimizeImageUrl(unittest.TestCase):
     def test_empty_url(self):
@@ -196,6 +196,22 @@ class TestExtractImageUrl(unittest.TestCase):
         self.assertIn("w=600", extract_image_url(entry))
 
 
+
+
+class TestGetFailedIds(unittest.TestCase):
+    def test_empty(self):
+        cur = MagicMock()
+        self.assertEqual(get_failed_ids(cur, []), set())
+        cur.execute.assert_not_called()
+
+    def test_some(self):
+        cur = MagicMock()
+        cur.fetchall.return_value = [(2,), (4,)]
+
+        self.assertEqual(get_failed_ids(cur, [1, 2, 3, 4]), {2, 4})
+        query, params = cur.execute.call_args[0]
+        self.assertIn("failed_articles", query)
+        self.assertEqual(params, ([1, 2, 3, 4],))
 
 
 class TestInsertFailedArticle(unittest.TestCase):
