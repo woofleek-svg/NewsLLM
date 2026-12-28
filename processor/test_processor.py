@@ -16,7 +16,31 @@ os.environ["LLM_URL"] = "http://llm"
 import main
 import requests
 
+
+def _llm_response(payload=None, status=200, headers=None, text="response body"):
+    response = MagicMock()
+    response.status_code = status
+    response.headers = headers or {}
+    response.text = text
+    response.json.return_value = payload
+    if status >= 400:
+        response.raise_for_status.side_effect = requests.HTTPError(
+            f"HTTP {status}", response=response
+        )
+    return response
+
+
+def _valid_llm_body(content=None):
+    valid_json = {"summary": "test", "tags": ["a"], "entities": [], "urgency_score": 1}
+    return {"choices": [{"message": {"content": content or json.dumps(valid_json)}}]}
+
+
 class TestCallLLM:
+    @pytest.fixture(autouse=True)
+    def _start_at_first_endpoint(self):
+        with patch.object(main, "get_next_llm_url", side_effect=lambda: main.LLM_URLS[0]):
+            yield
+
     @patch("main.requests.post")
     def test_call_llm_success_litellm(self, mock_post):
         mock_response = MagicMock()
@@ -114,6 +138,104 @@ class TestCallLLM:
         mock_post.side_effect = requests.RequestException("Timeout")
         with pytest.raises(requests.RequestException):
             main.call_llm("Tech", "Title", "Feed", "Content")
+
+    @patch("main._sleep_before_retry", create=True)
+    @patch("main.requests.post")
+    def test_call_llm_failover_after_500(self, mock_post, mock_sleep):
+        success = _llm_response(_valid_llm_body())
+        mock_post.side_effect = [_llm_response(status=500), success]
+
+        with patch.object(main, "LLM_URLS", ["http://one", "http://two"]):
+            result, _ = main.call_llm("Tech", "Title", "Feed", "Content")
+
+        assert result["summary"] == "test"
+        assert [call.args[0] for call in mock_post.call_args_list] == ["http://one", "http://two"]
+        mock_sleep.assert_called_once()
+
+    @patch("main._sleep_before_retry", create=True)
+    @patch("main.requests.post")
+    def test_call_llm_failover_after_connection_error(self, mock_post, mock_sleep):
+        mock_post.side_effect = [requests.ConnectionError("down"), _llm_response(_valid_llm_body())]
+
+        with patch.object(main, "LLM_URLS", ["http://one", "http://two"]):
+            result, _ = main.call_llm("Tech", "Title", "Feed", "Content")
+
+        assert result["summary"] == "test"
+        assert mock_post.call_count == 2
+
+    @patch("main.requests.post")
+    def test_call_llm_400_is_permanent(self, mock_post):
+        mock_post.return_value = _llm_response(status=400, text="bad request")
+
+        with patch.object(main, "LLM_URLS", ["http://one", "http://two"]):
+            with pytest.raises(main.LLMPermanentError) as exc_info:
+                main.call_llm("Tech", "Title", "Feed", "Content")
+
+        assert exc_info.value.response.text == "bad request"
+        mock_post.assert_called_once()
+
+    @patch("main._sleep_before_retry", create=True)
+    @patch("main.requests.post")
+    def test_call_llm_429_honors_retry_after(self, mock_post, mock_sleep):
+        mock_post.side_effect = [
+            _llm_response(status=429, headers={"Retry-After": "120"}),
+            _llm_response(_valid_llm_body()),
+        ]
+
+        with patch.object(main, "LLM_URLS", ["http://one", "http://two"]):
+            main.call_llm("Tech", "Title", "Feed", "Content")
+
+        mock_sleep.assert_called_once_with(120.0, 0)
+
+    @pytest.mark.parametrize("payload", [
+        {},
+        {"choices": []},
+        {"choices": None},
+        {"choices": [{}]},
+        {"choices": [{"message": None}]},
+        {"choices": [{"message": {"content": None}}]},
+    ])
+    @patch("main.requests.post")
+    def test_call_llm_malformed_success_response(self, mock_post, payload):
+        mock_post.return_value = _llm_response(payload, text="malformed")
+
+        with patch.object(main, "LLM_URLS", ["http://one"]):
+            result, raw_text = main.call_llm("Tech", "Title", "Feed", "Content")
+
+        assert result is None
+        assert raw_text in ("", "malformed")
+
+    @patch("main.requests.post")
+    def test_call_llm_reasoning_only_json(self, mock_post):
+        valid_json = {"summary": "test", "tags": [], "entities": [], "urgency_score": 1}
+        body = {"choices": [{"message": {
+            "content": None,
+            "reasoning_content": json.dumps(valid_json),
+        }}]}
+        mock_post.return_value = _llm_response(body)
+
+        with patch.object(main, "LLM_URLS", ["http://one"]):
+            result, raw_text = main.call_llm("Tech", "Title", "Feed", "Content")
+
+        assert result == valid_json
+        assert raw_text == json.dumps(valid_json)
+
+    @patch("main.requests.post")
+    def test_call_llm_reasoning_only_without_json(self, mock_post):
+        body = {"choices": [{"message": {"content": None, "reasoning_content": "thinking only"}}]}
+        mock_post.return_value = _llm_response(body)
+
+        with patch.object(main, "LLM_URLS", ["http://one"]):
+            result, raw_text = main.call_llm("Tech", "Title", "Feed", "Content")
+
+        assert result is None
+        assert raw_text == "thinking only"
+
+    def test_retry_backoff_is_bounded(self):
+        with patch("main.random.uniform", return_value=0), patch("main.time.sleep") as mock_sleep:
+            main._sleep_before_retry(120, 10)
+        mock_sleep.assert_called_once_with(main.LLM_RETRY_BACKOFF_MAX)
+
 
 class TestValidateLLMOutput:
     def test_validate_success(self):

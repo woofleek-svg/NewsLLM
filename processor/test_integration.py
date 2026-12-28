@@ -104,6 +104,36 @@ class TestRunCycle:
         mock_purge.assert_called_once_with(mock_cur)
         mock_conn.close.assert_called_once()
 
+    def test_run_cycle_transient_and_permanent_result_handling(self):
+        entry = {"id": 1, "title": "Article 1"}
+
+        def run_with_result(result):
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+            with patch("main.fetch_unread_entries", return_value=[entry]), \
+                 patch("main.get_db_connection", return_value=mock_conn), \
+                 patch("main.get_already_processed_ids", return_value=set()), \
+                 patch("main.get_failed_ids", return_value=set()), \
+                 patch("main.process_article_task", return_value=result), \
+                 patch("main.insert_failed_article") as mock_insert_failed, \
+                 patch("main.mark_entry_read") as mock_mark_read, \
+                 patch("main.purge_old_records", return_value=0):
+                main.run_cycle()
+            return mock_insert_failed, mock_mark_read
+
+        mock_insert_failed, mock_mark_read = run_with_result({
+            "type": "critical", "entry": entry, "error": "try later",
+        })
+        mock_insert_failed.assert_not_called()
+        mock_mark_read.assert_not_called()
+
+        mock_insert_failed, mock_mark_read = run_with_result({
+            "type": "failed", "entry": entry, "error": "bad request", "raw_text": "bad",
+        })
+        mock_insert_failed.assert_called_once()
+        mock_mark_read.assert_called_once_with(entry["id"])
+
 class TestHandledEntryReconciliation:
     """Entries already stored in Postgres must not block later Miniflux pages."""
 
@@ -232,6 +262,43 @@ class TestProcessArticleTask:
 
         assert result["type"] == "critical"
         assert "LLM unreachable" in result["error"]
+
+    @patch("main.requests.post")
+    def test_process_article_task_400_dead_letters(self, mock_post):
+        response = MagicMock()
+        response.status_code = 400
+        response.headers = {}
+        response.text = "bad request"
+        response.raise_for_status.side_effect = requests.HTTPError("HTTP 400", response=response)
+        mock_post.return_value = response
+
+        with patch.object(main, "LLM_URLS", ["http://one", "http://two"]), \
+             patch.object(main, "MAX_RETRIES", 3):
+            result = main.process_article_task(self.entry)
+
+        assert result["type"] == "failed"
+        assert result["raw_text"] == "bad request"
+        assert "HTTP 400" in result["error"]
+        mock_post.assert_called_once()
+
+    @patch("main._sleep_before_retry", create=True)
+    @patch("main.requests.post")
+    def test_process_article_task_500_stays_unread_for_retry(self, mock_post, mock_sleep):
+        response = MagicMock()
+        response.status_code = 500
+        response.headers = {}
+        response.text = "server error"
+        response.raise_for_status.side_effect = requests.HTTPError("HTTP 500", response=response)
+        mock_post.return_value = response
+
+        with patch.object(main, "LLM_URLS", ["http://one"]), \
+             patch.object(main, "MAX_RETRIES", 1):
+            result = main.process_article_task(self.entry)
+
+        assert result["type"] == "critical", result
+        assert "HTTP 500" in result["error"]
+        assert mock_post.call_count == 2
+        mock_sleep.assert_called_once_with(None, 0)
 
 class TestPurgeOldRecords:
     """Tests for the database purge logic."""

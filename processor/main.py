@@ -7,6 +7,7 @@ and writes structured output to the output Postgres database.
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
@@ -14,6 +15,8 @@ import threading
 import typing
 import urllib.parse
 import itertools
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -37,6 +40,23 @@ log = logging.getLogger("news-processor")
 
 class ConfigurationError(ValueError):
     """Raised when the processor environment is not usable."""
+
+
+class LLMRequestError(requests.RequestException):
+    """Base error for an LLM request that needs article-level handling."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None, response=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.response = response
+
+
+class LLMTransientError(LLMRequestError):
+    """An LLM failure that can be retried without dead-lettering the article."""
+
+
+class LLMPermanentError(LLMRequestError):
+    """An LLM request failure that cannot be fixed by retrying."""
 
 
 _PLACEHOLDER_CREDENTIALS = {"***", "password", "password123", "todo", "tbd"}
@@ -298,12 +318,87 @@ def mark_entry_read(entry_id: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def call_llm(category: str, title: str, feed_name: str, content: str) -> tuple[dict | None, str]:
-    """Send article to the LLM and return (parsed_json, raw_text).
+LLM_RETRY_BACKOFF_BASE = 0.25
+LLM_RETRY_BACKOFF_MAX = 2.0
+_TRANSIENT_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 
-    Supports llama.cpp, Ollama, vLLM, and any OpenAI-compatible API.
-    Returns (None, raw_text) if the response can't be parsed as JSON.
-    Raises requests.RequestException if the server is unreachable.
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Return Retry-After seconds, accepting delta-seconds and HTTP dates."""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0.0, retry_at.timestamp() - time.time())
+
+
+def _sleep_before_retry(retry_after: float | None, attempt: int) -> None:
+    """Sleep for bounded exponential backoff with jitter and server guidance."""
+    backoff = min(LLM_RETRY_BACKOFF_MAX, LLM_RETRY_BACKOFF_BASE * (2 ** min(attempt, 16)))
+    delay = max(backoff, min(retry_after or 0.0, LLM_RETRY_BACKOFF_MAX))
+    delay = min(LLM_RETRY_BACKOFF_MAX, delay + random.uniform(0, delay * 0.1))
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _parse_llm_response(resp: requests.Response) -> tuple[dict | None, str]:
+    """Extract message text and parse its JSON payload without assuming shape."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None, resp.text
+
+    choices = body.get("choices") if isinstance(body, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None, resp.text
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return None, resp.text
+
+    raw_text = message.get("content")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        reasoning = message.get("reasoning_content")
+        raw_text = reasoning if isinstance(reasoning, str) else ""
+
+    # Strip thinking/reasoning/reserved blocks from a working copy.
+    cleaned = raw_text
+    for pattern in [
+        r'<thinking[^>]*>.*?</thinking>',
+        r'<reasoning[^>]*>.*?</reasoning>',
+        r'<think>.*?</think>',
+        r'<\|reserved_[0-9]+\|>',
+    ]:
+        cleaned = re.sub(pattern, '', cleaned, flags=re.DOTALL)
+    cleaned = cleaned.strip()
+
+    # Extract JSON from potential surrounding text or markdown fences.
+    json_match = re.search(r"({.*})", cleaned, re.DOTALL)
+    if json_match:
+        cleaned = json_match.group(1)
+    elif cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    try:
+        return json.loads(cleaned), raw_text
+    except json.JSONDecodeError:
+        return None, raw_text
+
+
+def call_llm(category: str, title: str, feed_name: str, content: str) -> tuple[dict | None, str]:
+    """Send an article to an available LLM endpoint and parse its JSON response.
+
+    Transient HTTP and connection failures fail over to the remaining endpoints.
+    Permanent HTTP failures raise LLMPermanentError for dead-letter handling.
+    Malformed successful responses return (None, raw_text) for dead-letter handling.
     """
     user_message = (
         f"Category: {category}\n"
@@ -344,41 +439,42 @@ def call_llm(category: str, title: str, feed_name: str, content: str) -> tuple[d
     if LLM_API_KEY:
         headers["Authorization"] = f"Bearer {LLM_API_KEY}"
 
-    llm_url = get_next_llm_url()
-    resp = requests.post(llm_url, json=payload, headers=headers, timeout=300)
-    resp.raise_for_status()
+    last_error = None
+    if not LLM_URLS:
+        raise LLMTransientError("No LLM endpoints configured")
+    preferred_url = get_next_llm_url()
+    start_index = LLM_URLS.index(preferred_url) if preferred_url in LLM_URLS else 0
+    ordered_urls = LLM_URLS[start_index:] + LLM_URLS[:start_index]
+    for endpoint_index, llm_url in enumerate(ordered_urls):
+        resp = None
+        try:
+            resp = requests.post(llm_url, json=payload, headers=headers, timeout=300)
+            resp.raise_for_status()
+        except requests.HTTPError as exc:
+            error_response = exc.response if exc.response is not None else resp
+            if error_response is None:
+                last_error = LLMTransientError(str(exc))
+            else:
+                status = error_response.status_code
+                retry_after = _parse_retry_after(error_response.headers.get("Retry-After"))
+                message = f"LLM endpoint {llm_url} returned HTTP {status}"
+                if status in _TRANSIENT_HTTP_STATUSES or status >= 500:
+                    last_error = LLMTransientError(
+                        message, retry_after=retry_after, response=error_response
+                    )
+                else:
+                    raise LLMPermanentError(message, response=error_response) from exc
+        except requests.RequestException as exc:
+            last_error = LLMTransientError(str(exc), response=exc.response)
+        else:
+            return _parse_llm_response(resp)
 
-    try:
-        msg = resp.json().get("choices", [{}])[0].get("message", {})
-        raw_text = msg.get("content") or msg.get("reasoning_content", "")
-    except (ValueError, KeyError, IndexError):
-        return None, resp.text
+        if endpoint_index + 1 < len(LLM_URLS):
+            _sleep_before_retry(last_error.retry_after, endpoint_index)
 
-    # Strip thinking/reasoning/reserved blocks from a working copy
-    cleaned = raw_text
-    for pattern in [
-        r'<thinking[^>]*>.*?</thinking>',
-        r'<reasoning[^>]*>.*?</reasoning>',
-        r'<think>.*?</think>',
-        r'<\|reserved_[0-9]+\|>',
-    ]:
-        cleaned = re.sub(pattern, '', cleaned, flags=re.DOTALL)
-    cleaned = cleaned.strip()
-
-    # Extract JSON from potential surrounding text or markdown fences
-    json_match = re.search(r"({.*})", cleaned, re.DOTALL)
-    if json_match:
-        cleaned = json_match.group(1)
-    else:
-        # Fallback to existing fence stripping if regex fails to find braces
-        if cleaned.startswith("```"):
-            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-            cleaned = re.sub(r"\s*```$", "", cleaned)
-
-    try:
-        return json.loads(cleaned), raw_text
-    except (json.JSONDecodeError, KeyError):
-        return None, raw_text
+    if last_error is None:
+        last_error = LLMTransientError("No LLM endpoints configured")
+    raise last_error
 
 
 def validate_llm_output(data: dict) -> str | None:
@@ -582,6 +678,19 @@ def process_article_task(entry: dict) -> dict:
             start = time.monotonic()
             llm_output, raw_text = call_llm(category, title, feed_name, content)
             processing_ms = int((time.monotonic() - start) * 1000)
+        except LLMPermanentError as exc:
+            raw_text = exc.response.text if exc.response is not None else None
+            return {
+                "entry": entry,
+                "error": f"LLM request rejected: {exc}",
+                "raw_text": raw_text,
+                "type": "failed",
+            }
+        except LLMTransientError as exc:
+            if attempt < MAX_RETRIES:
+                _sleep_before_retry(exc.retry_after, attempt)
+                continue
+            return {"entry": entry, "error": f"LLM unreachable: {exc}", "type": "critical"}
         except requests.RequestException as exc:
             return {"entry": entry, "error": f"LLM unreachable: {exc}", "type": "critical"}
 
