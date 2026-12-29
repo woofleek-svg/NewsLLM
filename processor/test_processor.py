@@ -145,6 +145,31 @@ class TestValidateLLMOutput:
         error = main.validate_llm_output(invalid_data)
         assert error.startswith("urgency_score must be 1-3")
 
+class TestInsertProcessedArticle:
+    def test_stores_configured_prompt_version(self):
+        entry = {
+            "id": 123,
+            "title": "Test Article",
+            "url": "https://example.com/article",
+            "published_at": "2026-12-29T00:00:00Z",
+            "feed": {"title": "Test Feed", "category": {"title": "Tech"}},
+        }
+        llm_output = {
+            "summary": "Summary",
+            "tags": ["tech"],
+            "entities": [],
+            "urgency_score": 1,
+        }
+        cur = MagicMock()
+
+        with patch("main.PROMPT_VERSION", "prompt-test-7"):
+            main.insert_processed_article(cur, entry, llm_output, "raw", 25)
+
+        sql, params = cur.execute.call_args.args
+        assert "prompt_version" in sql
+        assert params[-1] == "prompt-test-7"
+
+
 class TestImageExtraction:
     def test_optimize_image_url_passthrough(self):
         # No hostname

@@ -264,6 +264,30 @@ To add a custom theme, edit `themes.json` and add a new entry:
 
 Then use it: `email_briefing(subject="...", category="My City", theme="my-city")`
 
+## Output database migrations
+
+The processor applies versioned SQL migrations from `processor/migrations/` at startup, before processing articles. Each migration runs in its own transaction and is recorded in `schema_migrations`. Fresh output volumes include the current schema directly; existing volumes are marked as legacy schema version 1 and upgraded automatically. Migration version 2 adds `prompt_version` and marks existing articles as prompt version `1`; new articles store the configured `PROMPT_VERSION`.
+
+Query the applied schema and prompt versions with:
+
+```bash
+docker compose exec postgres-output psql -U newsagent -d news_output \
+  -c 'SELECT version, name, applied_at FROM schema_migrations ORDER BY version;'
+docker compose exec postgres-output psql -U newsagent -d news_output \
+  -c 'SELECT prompt_version, COUNT(*) FROM processed_articles GROUP BY prompt_version;'
+```
+
+Before an upgrade, back up the output database:
+
+```bash
+docker compose exec postgres-output pg_dump -U newsagent -d news_output -Fc -f /tmp/news_output.dump
+docker cp "$(docker compose ps -q postgres-output):/tmp/news_output.dump" ./news_output.dump
+```
+
+After upgrading the processor image, recreate `news-processor` with `docker compose up -d --build news-processor`. Startup fails rather than processing articles if a migration cannot be applied.
+
+For rollback, restore the previous processor image and recreate `news-processor`. The additive `prompt_version` column and migration history are harmless to the previous schema. Do not drop either automatically; restore `news_output.dump` only if data loss must be reversed, using a new backup first.
+
 ## Project Structure
 
 ```
@@ -276,6 +300,8 @@ NewsLLM/
 │   ├── Dockerfile
 │   ├── requirements.txt
 │   ├── main.py               # LLM processing pipeline
+│   ├── schema_migrations.py  # Transactional output schema upgrades
+│   ├── migrations/           # Versioned output database SQL migrations
 │   └── test_*.py             # Processor unit and integration tests
 ├── mcp-server/
 │   ├── Dockerfile

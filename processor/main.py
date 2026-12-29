@@ -21,6 +21,7 @@ from socketserver import ThreadingMixIn
 import psycopg2
 
 from shared.urls import is_safe_url, parse_safe_url
+from schema_migrations import apply_migrations
 import psycopg2.extras
 import requests
 
@@ -514,8 +515,8 @@ def insert_processed_article(cur: psycopg2.extensions.cursor, entry: dict, llm_o
         INSERT INTO processed_articles
             (miniflux_id, source_feed, category, original_title, original_url,
              published_at, image_url, summary, tags, entities, urgency_score,
-             model_used, processing_ms, raw_llm_output)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             model_used, processing_ms, raw_llm_output, prompt_version)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (miniflux_id) DO NOTHING
         """,
         (
@@ -533,6 +534,7 @@ def insert_processed_article(cur: psycopg2.extensions.cursor, entry: dict, llm_o
             LLM_MODEL,
             processing_ms,
             json.dumps({"raw": raw_text}),
+            PROMPT_VERSION,
         ),
     )
 
@@ -707,10 +709,25 @@ def run_cycle() -> None:
         conn.close()
 
 
+def initialize_database() -> None:
+    """Apply all pending output schema migrations before processing begins."""
+    conn = get_db_connection()
+    try:
+        apply_migrations(conn)
+    finally:
+        conn.close()
+
+
 def main() -> None:
     """Run the news processor service."""
     if not LLM_URLS:
         log.critical("No LLM endpoints configured (set LLM_URLS or LLM_URL) — cannot start")
+        sys.exit(1)
+
+    try:
+        initialize_database()
+    except Exception as exc:
+        log.critical("Output database migration failed: %s — halting startup", exc)
         sys.exit(1)
 
     start_health_server()
