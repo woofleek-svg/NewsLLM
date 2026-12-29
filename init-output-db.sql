@@ -24,7 +24,8 @@ CREATE TABLE processed_articles (
     -- Processing metadata
     model_used      VARCHAR(100) NOT NULL,
     processing_ms   INTEGER,
-    raw_llm_output  JSONB
+    raw_llm_output  JSONB,
+    prompt_version  VARCHAR(100) NOT NULL DEFAULT '1'
 );
 
 -- Index for morning briefing query (recent articles sorted by urgency)
@@ -50,3 +51,15 @@ CREATE TABLE failed_articles (
     failed_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     retry_count     SMALLINT NOT NULL DEFAULT 0
 );
+
+-- Applied migration history; version 1 is the original schema and version 2
+-- adds prompt_version. Existing volumes are baselined by the processor.
+CREATE TABLE schema_migrations (
+    version     INTEGER PRIMARY KEY,
+    name        VARCHAR(255) NOT NULL,
+    applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO schema_migrations (version, name) VALUES
+    (1, 'original output schema'),
+    (2, '002_add_prompt_version.sql');

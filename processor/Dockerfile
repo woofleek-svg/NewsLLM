@@ -8,6 +8,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
+COPY schema_migrations.py .
+COPY migrations ./migrations
 COPY shared ./shared
 
 CMD ["python", "-u", "main.py"]
