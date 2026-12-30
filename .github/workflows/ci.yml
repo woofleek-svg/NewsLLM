@@ -52,14 +52,14 @@ jobs:
         run: |
           set -e
           cd processor
-          pip install -q -r requirements.txt
+          pip install -q -r requirements-dev.txt
           python3 -m pytest . -v --tb=short
 
       - name: Test mcp-server
         run: |
           set -e
           cd mcp-server
-          pip install -q -r requirements.txt
+          pip install -q -r requirements-dev.txt
           python3 -m pytest . -v --tb=short
 
   docker:
@@ -76,3 +76,19 @@ jobs:
 
       - name: Build MCP server image
         run: docker build -t news-mcp-server ./mcp-server
+
+      - name: Smoke test processor image
+        run: |
+          docker run --rm \
+            -e MINIFLUX_URL=http://miniflux:8080/v1 \
+            -e MINIFLUX_API_KEY=ci-smoke-test \
+            -e OUTPUT_DB_URL=postgresql://newsagent:ci-smoke-test@postgres-output:5432/news_output \
+            --entrypoint python news-processor \
+            -c 'import importlib.util, os; assert os.getuid() != 0; import main; assert importlib.util.find_spec("pytest") is None'
+
+      - name: Smoke test MCP server image
+        run: |
+          docker run --rm \
+            -e OUTPUT_DB_URL=postgresql://newsagent:ci-smoke-test@postgres-output:5432/news_output \
+            --entrypoint python news-mcp-server \
+            -c 'import importlib.util, os; assert os.getuid() != 0; import server; assert importlib.util.find_spec("pytest") is None'

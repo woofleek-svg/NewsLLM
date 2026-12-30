@@ -1,6 +1,11 @@
 .git/
-__pycache__/
-*.pyc
 .env
-tests/
 .github/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+tests/
+test_*.py
+requirements-dev.txt
