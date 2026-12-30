@@ -274,12 +274,14 @@ NewsLLM/
 ├── shared/                   # URL helpers copied into both images
 ├── processor/
 │   ├── Dockerfile
-│   ├── requirements.txt
+│   ├── requirements.txt         # Pinned runtime dependencies
+│   ├── requirements-dev.txt     # Pinned local/CI test dependencies
 │   ├── main.py               # LLM processing pipeline
 │   └── test_*.py             # Processor unit and integration tests
 ├── mcp-server/
 │   ├── Dockerfile
-│   ├── requirements.txt
+│   ├── requirements.txt         # Pinned runtime dependencies
+│   ├── requirements-dev.txt     # Pinned local/CI test dependencies
 │   ├── server.py             # MCP tool server + email
 │   ├── themes.json           # Email theme definitions (hot-reloaded)
 │   └── test_*.py             # MCP and email tests
@@ -294,9 +296,13 @@ Create an isolated Python environment and install both components' dependencies:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install -r processor/requirements.txt -r mcp-server/requirements.txt
+pip install -r processor/requirements-dev.txt -r mcp-server/requirements-dev.txt
 pip install ruff
 ```
+
+Docker images install only the pinned runtime `requirements.txt` files. The
+`requirements-dev.txt` files add the pinned test runner for local development
+and CI without including pytest in runtime images.
 
 Run the same checks used by CI:
 
