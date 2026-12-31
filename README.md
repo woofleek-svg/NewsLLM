@@ -181,7 +181,9 @@ Key settings:
 | `MCP_HEALTH_PORT` | `9091` | MCP health server port |
 | `SMTP_HOST` | `smtp.gmail.com` | SMTP server hostname |
 | `SMTP_PORT` | `587` | SMTP server port |
-| `SMTP_USER` / `SMTP_PASSWORD` | — | SMTP credentials for email briefings |
+| `SMTP_MODE` | `starttls` | Transport mode: `starttls`, `ssl`, or `plain` for local servers |
+| `SMTP_USER` / `SMTP_PASSWORD` | — | Optional SMTP credentials; leave both empty for unauthenticated servers |
+| `SMTP_FROM` | — | Optional sender override; defaults to `SMTP_USER` or `newsllm@localhost` |
 | `EMAIL_RECIPIENTS` | — | Comma-separated default email recipients |
 | `EMAIL_RATE_LIMIT` | `10` | Emails per minute; `0` disables the limit |
 
@@ -317,7 +319,7 @@ Keep changes focused, add regression tests for behavioral fixes, and include the
 - **The processor cannot reach the LLM on Linux:** `docker-compose.yml` maps `host.docker.internal` to the host gateway. Set `LLM_URL` to an address reachable from the container if your LLM uses a different interface.
 - **Port 8100 or a health port is already in use:** change `MCP_PORT`, `PROCESSOR_HEALTH_PORT`, or `MCP_HEALTH_PORT` in `.env` and update the corresponding client/health URL.
 - **No articles are purged:** retention runs at the end of every processor cycle, including idle cycles. Check the processor logs and `PURGE_INTERVAL_HOURS`.
-- **Email is not sent:** configure `SMTP_USER`, `SMTP_PASSWORD`, and at least one recipient. `EMAIL_RATE_LIMIT=0` disables rate limiting.
+- **Email is not sent:** configure `SMTP_HOST`, `SMTP_PORT`, and at least one recipient. Use `SMTP_MODE=starttls` for Gmail, `ssl` for implicit TLS, or `plain` for a local unauthenticated server. Set `SMTP_FROM` when the server requires a specific sender. Email tools return `sent` only after the SMTP server accepts the message; connection, authentication, and refused-recipient failures return `failed` and are logged. `EMAIL_RATE_LIMIT=0` disables rate limiting.
 
 ## Example Image
 <img width="1318" height="2014" alt="image" src="https://github.com/user-attachments/assets/8690e869-176a-4075-a2c1-4b02e6dd3cd7" />

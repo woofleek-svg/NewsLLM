@@ -16,6 +16,7 @@ import typing
 from contextlib import contextmanager
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import parseaddr
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
@@ -32,6 +33,8 @@ SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+SMTP_MODE = os.environ.get("SMTP_MODE", "starttls").strip().lower()
+SMTP_FROM = os.environ.get("SMTP_FROM", "").strip()
 EMAIL_RECIPIENTS = [e.strip() for e in os.environ.get("EMAIL_RECIPIENTS", "").split(",") if e.strip()]
 HEALTH_PORT = int(os.environ.get("MCP_HEALTH_PORT", os.environ.get("HEALTH_PORT", "9091")))
 MCP_HOST = os.environ.get("MCP_HOST", "0.0.0.0")
@@ -127,19 +130,62 @@ def _check_email_rate_limit() -> dict | None:
     return None
 
 
+def _validate_email_address(value: str) -> None:
+    """Require one plain email address without header-injection characters."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Email addresses must be non-empty strings.")
+    if value != value.strip() or "\r" in value or "\n" in value:
+        raise ValueError(f"Invalid email address: {value!r}")
+    _, parsed_address = parseaddr(value)
+    if (
+        not parsed_address
+        or parsed_address != value
+        or value.count("@") != 1
+        or any(char.isspace() for char in value)
+    ):
+        raise ValueError(f"Invalid email address: {value!r}")
+
+
+def _validate_subject(subject: str) -> None:
+    """Reject empty subjects and CR/LF header injection."""
+    if not isinstance(subject, str) or not subject.strip():
+        raise ValueError("Email subject must be a non-empty string.")
+    if "\r" in subject or "\n" in subject:
+        raise ValueError("Email subject must not contain CR or LF characters.")
+
+
 def _check_email_config() -> dict | None:
-    """Validate SMTP credentials and recipients. Returns error dict or None."""
-    if not SMTP_USER or not SMTP_PASSWORD:
-        log.error("SMTP credentials not configured")
-        return {"success": False, "error": "Set SMTP_USER and SMTP_PASSWORD environment variables."}
+    """Validate SMTP transport, authentication, and sender settings."""
+    mode = SMTP_MODE.strip().lower() if isinstance(SMTP_MODE, str) else ""
+    if mode not in {"starttls", "ssl", "plain"}:
+        log.error("Invalid SMTP_MODE: %s", SMTP_MODE)
+        return {"success": False, "error": "SMTP_MODE must be starttls, ssl, or plain."}
+    if bool(SMTP_USER) != bool(SMTP_PASSWORD):
+        log.error("SMTP authentication requires both SMTP_USER and SMTP_PASSWORD")
+        return {
+            "success": False,
+            "error": "Set both SMTP_USER and SMTP_PASSWORD, or leave both empty for unauthenticated SMTP.",
+        }
+    sender = SMTP_FROM or SMTP_USER or "newsllm@localhost"
+    try:
+        _validate_email_address(sender)
+    except ValueError as exc:
+        log.error("Invalid SMTP sender: %s", exc)
+        return {"success": False, "error": str(exc)}
     return None
 
 
 def _check_recipients(to_addrs: list[str] | None) -> dict | None:
-    """Validate that recipients list is non-empty. Returns error dict or None."""
-    if not to_addrs:
+    """Validate that recipients are non-empty, plain email addresses."""
+    if not isinstance(to_addrs, (list, tuple)) or not to_addrs:
         log.error("No recipients configured")
         return {"success": False, "error": "Set EMAIL_RECIPIENTS environment variable."}
+    try:
+        for recipient in to_addrs:
+            _validate_email_address(recipient)
+    except ValueError as exc:
+        log.error("Invalid recipient: %s", exc)
+        return {"success": False, "error": str(exc)}
     return None
 
 
@@ -658,48 +704,70 @@ def _build_plain_text(articles: list[dict], intro: str = "") -> str:
     return "\n".join(lines)
 
 
-def _send_smtp_worker(subject: str, html: str, plain: str, to_addrs: list[str]) -> None:
-    """Worker function to send email in the background."""
-    msg = MIMEMultipart("alternative")
-    msg["From"] = f"NewsLLM <{SMTP_USER}>"
-    msg["To"] = ", ".join(to_addrs)
-    msg["Subject"] = subject
-    msg.attach(MIMEText(plain, "plain"))
-    msg.attach(MIMEText(html, "html"))
-
+def _send_smtp_worker(subject: str, html: str, plain: str, to_addrs: list[str]) -> dict:
+    """Send one message and return its actual delivery result."""
+    result = {"recipients": to_addrs, "subject": subject}
     try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as server:
-            server.starttls(context=ssl.create_default_context())
-            server.login(SMTP_USER, SMTP_PASSWORD)
-            server.sendmail(SMTP_USER, to_addrs, msg.as_string())
-        log.info("Email sent to %s: %s", to_addrs, subject)
-    except smtplib.SMTPException as exc:
+        _validate_subject(subject)
+        if not to_addrs:
+            raise ValueError("No recipients configured.")
+        for recipient in to_addrs:
+            _validate_email_address(recipient)
+
+        mode = SMTP_MODE.strip().lower() if isinstance(SMTP_MODE, str) else ""
+        if mode not in {"starttls", "ssl", "plain"}:
+            raise ValueError("SMTP_MODE must be starttls, ssl, or plain.")
+        sender = SMTP_FROM or SMTP_USER or "newsllm@localhost"
+        _validate_email_address(sender)
+
+        msg = MIMEMultipart("alternative")
+        msg["From"] = f"NewsLLM <{sender}>"
+        msg["To"] = ", ".join(to_addrs)
+        msg["Subject"] = subject
+        msg.attach(MIMEText(plain, "plain"))
+        msg.attach(MIMEText(html, "html"))
+
+        if mode == "ssl":
+            connection = smtplib.SMTP_SSL(
+                SMTP_HOST,
+                SMTP_PORT,
+                timeout=30,
+                context=ssl.create_default_context(),
+            )
+        else:
+            connection = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30)
+
+        with connection as server:
+            if mode == "starttls":
+                server.starttls(context=ssl.create_default_context())
+            if SMTP_USER and SMTP_PASSWORD:
+                server.login(SMTP_USER, SMTP_PASSWORD)
+            refused = server.sendmail(sender, to_addrs, msg.as_string())
+
+        if refused:
+            raise smtplib.SMTPRecipientsRefused(refused)
+    except (smtplib.SMTPException, OSError, ValueError) as exc:
         log.error("Failed to send email to %s: %s", to_addrs, exc)
+        return {
+            "success": False,
+            "status": "failed",
+            "error": f"SMTP delivery failed: {exc}",
+            **result,
+        }
+
+    log.info("Email sent to %s: %s", to_addrs, subject)
+    return {"success": True, "status": "sent", **result}
 
 
 def _send_smtp(subject: str, html: str, plain: str, to_addrs: list[str]) -> dict:
-    """Dispatches an email to be sent in a background thread. Returns status dict."""
-    if not SMTP_USER or not SMTP_PASSWORD:
-        log.error('SMTP credentials not configured')
-        return {'success': False, 'error': 'Set SMTP_USER and SMTP_PASSWORD environment variables.'}
-    if not to_addrs:
-        log.error('No recipients configured')
-        return {'success': False, 'error': 'Set EMAIL_RECIPIENTS environment variable.'}
-
-    # Dispatch to background thread to avoid blocking the MCP client
-    thread = threading.Thread(
-        target=_send_smtp_worker,
-        args=(subject, html, plain, to_addrs),
-        daemon=True
-    )
-    thread.start()
-
-    return {
-        "status": "queued",
-        "info": "Email dispatching in background",
-        "recipients": to_addrs,
-        "subject": subject
-    }
+    """Send an email synchronously and return confirmed delivery status."""
+    config_err = _check_email_config()
+    if config_err:
+        return config_err
+    recipient_err = _check_recipients(to_addrs)
+    if recipient_err:
+        return recipient_err
+    return _send_smtp_worker(subject, html, plain, to_addrs)
 
 
 # ---------------------------------------------------------------------------
@@ -761,14 +829,14 @@ def email_briefing(
     if rate_limit_err:
         return rate_limit_err
 
-    if not SMTP_USER or not SMTP_PASSWORD:
-        log.error('SMTP credentials not configured')
-        return {'success': False, 'error': 'Set SMTP_USER and SMTP_PASSWORD environment variables.'}
+    config_err = _check_email_config()
+    if config_err:
+        return config_err
 
     to_addrs = recipients if recipients else EMAIL_RECIPIENTS
-    if not to_addrs:
-        log.error('No recipients configured')
-        return {'success': False, 'error': 'Set EMAIL_RECIPIENTS environment variable.'}
+    recipient_err = _check_recipients(to_addrs)
+    if recipient_err:
+        return recipient_err
 
     with get_db() as cur:
         articles = _query_articles(cur, category, hours, limit)
@@ -804,14 +872,14 @@ def send_email(subject: str, body: str, recipients: list[str] | None = None) -> 
     if rate_limit_err:
         return rate_limit_err
 
-    if not SMTP_USER or not SMTP_PASSWORD:
-        log.error('SMTP credentials not configured')
-        return {'success': False, 'error': 'Set SMTP_USER and SMTP_PASSWORD environment variables.'}
+    config_err = _check_email_config()
+    if config_err:
+        return config_err
 
     to_addrs = recipients if recipients else EMAIL_RECIPIENTS
-    if not to_addrs:
-        log.error('No recipients configured')
-        return {'success': False, 'error': 'Set EMAIL_RECIPIENTS environment variable.'}
+    recipient_err = _check_recipients(to_addrs)
+    if recipient_err:
+        return recipient_err
 
     html_body = f"""\
 <html><body style="font-family: -apple-system, Arial, sans-serif; max-width: 680px; margin: 0 auto;">

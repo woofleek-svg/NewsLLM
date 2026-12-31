@@ -166,32 +166,102 @@ class TestIntegration(unittest.TestCase):
         self.assertFalse(server.is_safe_url(None))
 
     def test_send_smtp(self):
-        # Restore actual values after test
-        orig_user = server.SMTP_USER
-        orig_pwd = server.SMTP_PASSWORD
+        for mode in ("starttls", "ssl", "plain"):
+            with self.subTest(mode=mode), patch.multiple(
+                server,
+                SMTP_USER="user@example.com",
+                SMTP_PASSWORD="password",
+                SMTP_MODE=mode,
+                SMTP_FROM="",
+            ), patch("server.smtplib.SMTP") as smtp, patch("server.smtplib.SMTP_SSL") as smtp_ssl:
+                selected = smtp_ssl if mode == "ssl" else smtp
+                connection = selected.return_value.__enter__.return_value
+                connection.sendmail.return_value = {}
 
-        with patch("server.smtplib.SMTP"):
-            # test with SMTP configured
-            server.SMTP_USER = "user"
-            server.SMTP_PASSWORD = "password"
-            res = server._send_smtp("Subj", "<html>", "plain", ["a@b.com"])
-            self.assertEqual(res["status"], "queued")
-            # Note: mocking threading.Thread or waiting for worker would be cleaner for asserting sendmail
+                res = server._send_smtp("Subj", "<html>", "plain", ["a@b.com"])
 
-            # test without credentials
-            server.SMTP_USER = ""
+                self.assertTrue(res["success"])
+                self.assertEqual(res["status"], "sent")
+                selected.assert_called_once()
+                self.assertEqual(connection.starttls.called, mode == "starttls")
+                connection.login.assert_called_once_with("user@example.com", "password")
+
+        with patch.multiple(
+            server, SMTP_USER="", SMTP_PASSWORD="password", SMTP_MODE="starttls", SMTP_FROM=""
+        ):
             res = server._send_smtp("Subj", "<html>", "plain", ["a@b.com"])
-            self.assertFalse(res.get("success", True))
+            self.assertFalse(res["success"])
             self.assertIn("SMTP_USER", res["error"])
 
-            # test without recipients
-            server.SMTP_USER = "user"
+        with patch.multiple(
+            server, SMTP_USER="user@example.com", SMTP_PASSWORD="password", SMTP_MODE="starttls", SMTP_FROM=""
+        ):
             res = server._send_smtp("Subj", "<html>", "plain", [])
-            self.assertFalse(res.get("success", True))
+            self.assertFalse(res["success"])
             self.assertIn("EMAIL_RECIPIENTS", res["error"])
 
-        server.SMTP_USER = orig_user
-        server.SMTP_PASSWORD = orig_pwd
+    def test_send_smtp_unauthenticated_plain(self):
+        with patch.multiple(
+            server,
+            SMTP_USER="",
+            SMTP_PASSWORD="",
+            SMTP_MODE="plain",
+            SMTP_FROM="news@example.com",
+        ), patch("server.smtplib.SMTP") as smtp:
+            connection = smtp.return_value.__enter__.return_value
+            connection.sendmail.return_value = {}
+
+            res = server._send_smtp("Local", "<html>", "plain", ["a@b.com"])
+
+            self.assertTrue(res["success"])
+            connection.starttls.assert_not_called()
+            connection.login.assert_not_called()
+            self.assertEqual(connection.sendmail.call_args[0][0], "news@example.com")
+
+    def test_send_smtp_connection_and_protocol_failures(self):
+        with patch.multiple(
+            server, SMTP_USER="user@example.com", SMTP_PASSWORD="password", SMTP_MODE="starttls", SMTP_FROM=""
+        ), patch("server.smtplib.SMTP", side_effect=OSError("connection refused")):
+            with self.assertLogs("mcp-server", level="ERROR"):
+                res = server._send_smtp("Subj", "<html>", "plain", ["a@b.com"])
+            self.assertFalse(res["success"])
+            self.assertEqual(res["status"], "failed")
+            self.assertIn("connection refused", res["error"])
+
+        with patch.multiple(
+            server, SMTP_USER="user@example.com", SMTP_PASSWORD="password", SMTP_MODE="starttls", SMTP_FROM=""
+        ), patch("server.smtplib.SMTP") as smtp:
+            connection = smtp.return_value.__enter__.return_value
+            connection.sendmail.side_effect = server.smtplib.SMTPException("authentication failed")
+            with self.assertLogs("mcp-server", level="ERROR"):
+                res = server._send_smtp("Subj", "<html>", "plain", ["a@b.com"])
+            self.assertFalse(res["success"])
+            self.assertIn("authentication failed", res["error"])
+
+        with patch.multiple(
+            server, SMTP_USER="user@example.com", SMTP_PASSWORD="password", SMTP_MODE="starttls", SMTP_FROM=""
+        ), patch("server.smtplib.SMTP") as smtp:
+            connection = smtp.return_value.__enter__.return_value
+            connection.sendmail.return_value = {"a@b.com": (550, b"refused")}
+            with self.assertLogs("mcp-server", level="ERROR"):
+                res = server._send_smtp("Subj", "<html>", "plain", ["a@b.com"])
+            self.assertFalse(res["success"])
+            self.assertEqual(res["status"], "failed")
+
+    def test_send_smtp_rejects_invalid_headers_and_mode(self):
+        cases = (
+            ("Bad\nSubject", ["a@b.com"], "starttls"),
+            ("Subj", ["not-an-email"], "starttls"),
+            ("Subj", ["a@b.com\nBcc: c@d.com"], "starttls"),
+            ("Subj", ["a@b.com"], "invalid"),
+        )
+        for subject, recipients, mode in cases:
+            with self.subTest(subject=subject, recipients=recipients, mode=mode), patch.multiple(
+                server, SMTP_USER="user@example.com", SMTP_PASSWORD="password", SMTP_MODE=mode, SMTP_FROM=""
+            ), patch("server.smtplib.SMTP") as smtp:
+                res = server._send_smtp(subject, "<html>", "plain", recipients)
+                self.assertFalse(res["success"])
+                smtp.assert_not_called()
 
     def test_email_briefing(self):
         self.mock_cur.fetchall.return_value = [
@@ -200,7 +270,7 @@ class TestIntegration(unittest.TestCase):
 
         orig_user = server.SMTP_USER
         orig_pwd = server.SMTP_PASSWORD
-        server.SMTP_USER = "user"
+        server.SMTP_USER = "user@example.com"
         server.SMTP_PASSWORD = "pwd"
         server.EMAIL_RECIPIENTS = ["a@b.com"]
 
