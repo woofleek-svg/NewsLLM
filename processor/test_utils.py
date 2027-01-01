@@ -1,5 +1,6 @@
 import sys
 import os
+import json
 import unittest
 from unittest.mock import MagicMock
 
@@ -234,8 +235,10 @@ class TestInsertFailedArticle(unittest.TestCase):
         params = call_args[1]
 
         self.assertIn("INSERT INTO failed_articles", query)
+        self.assertIn("entry_json", query)
         self.assertIn("ON CONFLICT (miniflux_id) DO NOTHING", query)
-        self.assertEqual(params, (123, "Test Article", "https://example.com/test", "Test Error", "Raw LLM output"))
+        self.assertEqual(params[:-1], (123, "Test Article", "https://example.com/test", "Test Error", "Raw LLM output"))
+        self.assertEqual(json.loads(params[-1]), entry)
 
     def test_insert_failed_article_without_raw_text(self):
         cur = MagicMock()
@@ -254,8 +257,10 @@ class TestInsertFailedArticle(unittest.TestCase):
         params = call_args[1]
 
         self.assertIn("INSERT INTO failed_articles", query)
+        self.assertIn("entry_json", query)
         self.assertIn("ON CONFLICT (miniflux_id) DO NOTHING", query)
-        self.assertEqual(params, (456, None, None, "Another Error", None))
+        self.assertEqual(params[:-1], (456, None, None, "Another Error", None))
+        self.assertEqual(json.loads(params[-1]), entry)
 
 if __name__ == '__main__':
     unittest.main()
