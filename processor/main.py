@@ -4,6 +4,7 @@ Polls Miniflux for unread articles, sends them to Qwen 3.5 via llama.cpp,
 and writes structured output to the output Postgres database.
 """
 
+import argparse
 import json
 import logging
 import os
@@ -131,6 +132,7 @@ LLM_API_KEY = os.environ.get("LLM_API_KEY", "")  # Required for vLLM with auth, 
 POLL_INTERVAL = _int_env("POLL_INTERVAL", 300, minimum=1)
 MAX_CONTENT_LENGTH = _int_env("MAX_CONTENT_LENGTH", 64000, minimum=1)
 MAX_RETRIES = _int_env("MAX_RETRIES", 1, minimum=0)
+FAILED_ARTICLE_MAX_RETRIES = _int_env("FAILED_ARTICLE_MAX_RETRIES", 3, minimum=0, maximum=32767)
 MAX_WORKERS = _int_env("MAX_WORKERS", 3, minimum=1)
 PURGE_INTERVAL_HOURS = _int_env("PURGE_INTERVAL_HOURS", 48, minimum=1)
 SYSTEM_PROMPT_FILE = os.environ.get("SYSTEM_PROMPT_FILE", "")
@@ -537,16 +539,213 @@ def insert_processed_article(cur: psycopg2.extensions.cursor, entry: dict, llm_o
     )
 
 
-def insert_failed_article(cur: psycopg2.extensions.cursor, entry: dict, error: str, raw_text: str | None = None) -> None:
-    """Insert a failed article into the dead letter table."""
+def _ensure_failed_article_schema(cur: psycopg2.extensions.cursor) -> None:
+    """Add the dead-letter retry fields without disturbing existing rows."""
     cur.execute(
         """
-        INSERT INTO failed_articles (miniflux_id, original_title, original_url, error_message, raw_llm_output)
-        VALUES (%s, %s, %s, %s, %s)
+        ALTER TABLE failed_articles
+        ADD COLUMN IF NOT EXISTS entry_json JSONB,
+        ADD COLUMN IF NOT EXISTS last_retry_at TIMESTAMPTZ
+        """
+    )
+
+
+def initialize_failed_article_schema() -> None:
+    """Upgrade existing output volumes before the processing service starts."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            _ensure_failed_article_schema(cur)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def insert_failed_article(cur: psycopg2.extensions.cursor, entry: dict, error: str, raw_text: str | None = None) -> None:
+    """Insert a failed article and retain the complete Miniflux entry for retries."""
+    cur.execute(
+        """
+        INSERT INTO failed_articles
+            (miniflux_id, original_title, original_url, error_message, raw_llm_output, entry_json)
+        VALUES (%s, %s, %s, %s, %s, %s)
         ON CONFLICT (miniflux_id) DO NOTHING
         """,
-        (entry["id"], entry.get("title"), entry.get("url"), error, raw_text),
+        (
+            entry["id"],
+            entry.get("title"),
+            entry.get("url"),
+            error,
+            raw_text,
+            json.dumps(entry),
+        ),
     )
+
+
+def _failed_retry_limit(max_retries: int | None) -> int:
+    """Resolve and validate the dead-letter retry limit."""
+    limit = FAILED_ARTICLE_MAX_RETRIES if max_retries is None else max_retries
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit <= 32767:
+        raise ValueError("max_retries must be an integer between 0 and 32767")
+    return limit
+
+
+def retry_failed_article(miniflux_id: int, max_retries: int | None = None) -> dict:
+    """Retry one dead-letter article using its stored Miniflux entry.
+
+    A successful retry moves the article to processed_articles and removes its
+    dead-letter row. Failed and critical retries update the same row, increment
+    retry_count, and retain the original failed_at timestamp for inspection.
+    """
+    limit = _failed_retry_limit(max_retries)
+    conn = get_db_connection()
+    try:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            _ensure_failed_article_schema(cur)
+            conn.commit()
+            cur.execute(
+                "SELECT entry_json, retry_count FROM failed_articles WHERE miniflux_id = %s",
+                (miniflux_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return {"status": "not_found", "miniflux_id": miniflux_id}
+
+            entry_json, retry_count = row
+            if retry_count >= limit:
+                return {
+                    "status": "exhausted",
+                    "miniflux_id": miniflux_id,
+                    "retry_count": retry_count,
+                    "max_retries": limit,
+                }
+            if entry_json is None:
+                return {
+                    "status": "missing_entry",
+                    "miniflux_id": miniflux_id,
+                    "retry_count": retry_count,
+                }
+
+            entry = entry_json if isinstance(entry_json, dict) else json.loads(entry_json)
+            if not isinstance(entry, dict):
+                raise ValueError("Stored Miniflux entry must be a JSON object")
+            try:
+                result = process_article_task(entry)
+            except Exception as exc:
+                log.exception("Unhandled exception while retrying article %d", miniflux_id)
+                result = {"type": "critical", "error": f"Retry worker failed: {exc}"}
+
+            if result["type"] == "success":
+                insert_processed_article(
+                    cur,
+                    entry,
+                    result["llm_output"],
+                    result["raw_text"],
+                    result["processing_ms"],
+                )
+                cur.execute("DELETE FROM failed_articles WHERE miniflux_id = %s", (miniflux_id,))
+                conn.commit()
+                mark_entry_read(miniflux_id)
+                return {
+                    "status": "processed",
+                    "miniflux_id": miniflux_id,
+                    "retry_count": retry_count + 1,
+                }
+
+            error = result.get("error") or "Unknown retry error"
+            raw_text = result.get("raw_text") if result["type"] == "failed" else None
+            cur.execute(
+                """
+                UPDATE failed_articles
+                SET retry_count = retry_count + 1,
+                    last_retry_at = NOW(),
+                    error_message = %s,
+                    raw_llm_output = COALESCE(%s, raw_llm_output)
+                WHERE miniflux_id = %s
+                """,
+                (error, raw_text, miniflux_id),
+            )
+            conn.commit()
+            return {
+                "status": result["type"],
+                "miniflux_id": miniflux_id,
+                "retry_count": retry_count + 1,
+                "error": error,
+            }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def list_failed_articles(max_retries: int | None = None) -> list[dict]:
+    """List dead-letter records with their current retry eligibility."""
+    limit = _failed_retry_limit(max_retries)
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            _ensure_failed_article_schema(cur)
+            conn.commit()
+            cur.execute(
+                """
+                SELECT miniflux_id, original_title, error_message, retry_count,
+                       failed_at, last_retry_at, entry_json IS NOT NULL
+                FROM failed_articles
+                ORDER BY failed_at, miniflux_id
+                """
+            )
+            return [
+                {
+                    "miniflux_id": row[0],
+                    "original_title": row[1],
+                    "error_message": row[2],
+                    "retry_count": row[3],
+                    "failed_at": row[4],
+                    "last_retry_at": row[5],
+                    "has_entry": row[6],
+                    "exhausted": row[3] >= limit,
+                    "retryable": row[6] and row[3] < limit,
+                }
+                for row in cur.fetchall()
+            ]
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def cli(argv: list[str] | None = None) -> int:
+    """Command-line interface for inspecting and retrying dead-letter articles."""
+    parser = argparse.ArgumentParser(description="Inspect or retry NewsLLM failed articles")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--retry", type=int, metavar="MINIFLUX_ID", help="retry one dead-letter article")
+    action.add_argument("--list", dest="list_failed", action="store_true", help="list dead-letter articles")
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=FAILED_ARTICLE_MAX_RETRIES,
+        help="maximum dead-letter retries (default: FAILED_ARTICLE_MAX_RETRIES)",
+    )
+    args = parser.parse_args(argv)
+    if args.max_retries < 0 or args.max_retries > 32767:
+        parser.error("--max-retries must be between 0 and 32767")
+
+    try:
+        if args.list_failed:
+            print(json.dumps(list_failed_articles(args.max_retries), default=str, indent=2))
+            return 0
+        result = retry_failed_article(args.retry, args.max_retries)
+    except Exception as exc:
+        log.error("Failed-article command failed: %s", exc)
+        return 1
+
+    print(json.dumps(result, default=str))
+    return 0 if result["status"] == "processed" else 1
 
 
 def purge_old_records(cur: psycopg2.extensions.cursor) -> int:
@@ -713,6 +912,12 @@ def main() -> None:
         log.critical("No LLM endpoints configured (set LLM_URLS or LLM_URL) — cannot start")
         sys.exit(1)
 
+    try:
+        initialize_failed_article_schema()
+    except Exception as exc:
+        log.critical("Failed-article schema upgrade failed: %s — halting startup", exc)
+        sys.exit(1)
+
     start_health_server()
     log.info("News processor starting (poll_interval=%ds, model=%s, workers=%d, backends=%d)", 
              POLL_INTERVAL, LLM_MODEL, MAX_WORKERS, len(LLM_URLS))
@@ -723,5 +928,14 @@ def main() -> None:
         time.sleep(POLL_INTERVAL)
 
 
-if __name__ == "__main__":
+def entrypoint(argv: list[str] | None = None) -> int:
+    """Run the service with no arguments, or the retry CLI with arguments."""
+    args = sys.argv[1:] if argv is None else argv
+    if args:
+        return cli(args)
     main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(entrypoint())

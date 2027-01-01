@@ -47,6 +47,8 @@ CREATE TABLE failed_articles (
     original_url    TEXT,
     error_message   TEXT NOT NULL,
     raw_llm_output  TEXT,
+    entry_json      JSONB,
     failed_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    retry_count     SMALLINT NOT NULL DEFAULT 0
+    retry_count     SMALLINT NOT NULL DEFAULT 0,
+    last_retry_at   TIMESTAMPTZ
 );

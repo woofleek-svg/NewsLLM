@@ -159,7 +159,7 @@ Swap the category, theme, and subject to create variants for different cities or
 
 All configuration is via environment variables in `.env`. See [.env.example](.env.example) for the full list.
 
-The processor validates configuration at startup. `MINIFLUX_URL`, `MINIFLUX_API_KEY`, and `OUTPUT_DB_URL` must be non-empty. `POLL_INTERVAL`, `MAX_CONTENT_LENGTH`, `MAX_WORKERS`, `PURGE_INTERVAL_HOURS`, and health ports must be positive; `MAX_RETRIES=0` is allowed to disable retries. Replace the `changeme_...` example passwords and placeholder API keys — placeholder credentials are rejected with an actionable startup error.
+The processor validates configuration at startup. `MINIFLUX_URL`, `MINIFLUX_API_KEY`, and `OUTPUT_DB_URL` must be non-empty. `POLL_INTERVAL`, `MAX_CONTENT_LENGTH`, `MAX_WORKERS`, `PURGE_INTERVAL_HOURS`, and health ports must be positive; `MAX_RETRIES=0` is allowed to disable retries. `FAILED_ARTICLE_MAX_RETRIES` accepts 0 through 32767. Replace the `changeme_...` example passwords and placeholder API keys — placeholder credentials are rejected with an actionable startup error.
 
 Key settings:
 
@@ -174,6 +174,7 @@ Key settings:
 | `POLL_INTERVAL` | `300` | Seconds between Miniflux polls |
 | `MAX_CONTENT_LENGTH` | `64000` | Max article chars sent to the LLM |
 | `MAX_RETRIES` | `1` | Retries on malformed LLM output before writing to `failed_articles` |
+| `FAILED_ARTICLE_MAX_RETRIES` | `3` | Maximum manual retries for a dead-letter article; `0` disables retries |
 | `MAX_WORKERS` | `3` | Concurrent LLM requests per processing cycle |
 | `PURGE_INTERVAL_HOURS` | `48` | Retention window for processed and failed articles |
 | `MCP_PORT` | `8100` | Host and container port for the MCP endpoint |
@@ -184,6 +185,29 @@ Key settings:
 | `SMTP_USER` / `SMTP_PASSWORD` | — | SMTP credentials for email briefings |
 | `EMAIL_RECIPIENTS` | — | Comma-separated default email recipients |
 | `EMAIL_RATE_LIMIT` | `10` | Emails per minute; `0` disables the limit |
+
+### Retrying failed articles
+
+Each new dead-letter record stores the complete Miniflux entry as `entry_json`.
+The processor adds `entry_json` and `last_retry_at` to existing output volumes at
+startup; the upgrade is additive and does not remove failed articles.
+
+Inspect dead-letter records and retry one without fetching the original entry
+from Miniflux:
+
+```bash
+docker compose exec news-processor python main.py --list
+docker compose exec news-processor python main.py --retry 123
+docker compose exec news-processor python main.py --retry 123 --max-retries 5
+```
+
+`FAILED_ARTICLE_MAX_RETRIES` sets the default limit (three retries); the CLI
+option overrides it for one invocation. A successful retry writes the processed
+article and removes the dead-letter row. A failed or critical retry increments
+`retry_count`, updates the error and `last_retry_at`, and preserves the row.
+Exhausted rows remain visible in `--list` with `exhausted: true`. Rows created
+before this retry workflow has no stored entry and return `missing_entry` rather
+than guessing at their original content.
 
 ### LLM Backend Examples
 
