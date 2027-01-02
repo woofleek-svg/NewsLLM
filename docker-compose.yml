@@ -99,8 +99,9 @@ services:
       start_period: 10s
 
   # --- MCP Layer ---
-  # The MCP endpoint has no authentication. Keep it on a trusted homelab
-  # network or place it behind your existing authenticated proxy.
+  # The MCP endpoint has no authentication. It is published on loopback by
+  # default; expose it on the LAN only on a trusted homelab network or place
+  # it behind an existing authenticated proxy.
   mcp-server:
     build: ./mcp-server
     restart: unless-stopped
@@ -108,13 +109,13 @@ services:
       postgres-output:
         condition: service_healthy
     ports:
-      - "${MCP_PORT:-8100}:8100"
+      - "${MCP_BIND_ADDRESS:-127.0.0.1}:${MCP_PORT:-8100}:8100"
     volumes:
       - ./mcp-server/themes.json:/app/themes.json:ro
     environment:
       OUTPUT_DB_URL: postgresql://newsagent:${OUTPUT_DB_PASSWORD:?Set OUTPUT_DB_PASSWORD in .env}@postgres-output:5432/news_output
       MCP_HOST: 0.0.0.0
-      MCP_PORT: ${MCP_PORT:-8100}
+      MCP_PORT: "8100"
       MCP_HEALTH_PORT: ${MCP_HEALTH_PORT:-9091}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
