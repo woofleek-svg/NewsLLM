@@ -103,9 +103,11 @@ The MCP server exposes these tools for AI clients:
 
 ### Connecting an MCP Client
 
-The server uses streamable-http transport at `http://<host>:8100/mcp` by default. Set `MCP_PORT` if you need a different host port.
+The server uses streamable-http transport at `http://<host>:8100/mcp` by default. The host publication defaults to `127.0.0.1`, so only clients on the Docker host can connect. Set `MCP_PORT` to use a different host port; the container always listens on port 8100.
 
-**Security note:** the MCP endpoint does not implement authentication. Keep it on a trusted homelab network or place it behind your existing authenticated proxy before exposing it beyond your LAN.
+To allow LAN clients, set `MCP_BIND_ADDRESS=0.0.0.0` in `.env`. This publishes the unauthenticated endpoint on all host interfaces.
+
+**Security note:** the MCP endpoint does not implement authentication. Keep it on loopback or a trusted homelab network. For access beyond that network, place it behind an existing authenticated proxy and ensure the proxy rejects unauthorized requests before they reach `/mcp`; do not expose the endpoint directly.
 
 **Claude Desktop / Claude Code:**
 ```json
@@ -176,7 +178,8 @@ Key settings:
 | `MAX_RETRIES` | `1` | Retries on malformed LLM output before writing to `failed_articles` |
 | `MAX_WORKERS` | `3` | Concurrent LLM requests per processing cycle |
 | `PURGE_INTERVAL_HOURS` | `48` | Retention window for processed and failed articles |
-| `MCP_PORT` | `8100` | Host and container port for the MCP endpoint |
+| `MCP_BIND_ADDRESS` | `127.0.0.1` | Host address for the MCP publication; use `0.0.0.0` only for a trusted LAN or proxy |
+| `MCP_PORT` | `8100` | Host port for the MCP endpoint; the container always listens on `8100` |
 | `PROCESSOR_HEALTH_PORT` | `9090` | Processor health server port |
 | `MCP_HEALTH_PORT` | `9091` | MCP health server port |
 | `SMTP_HOST` | `smtp.gmail.com` | SMTP server hostname |
